@@ -107,8 +107,8 @@ func TestShouldSkipUnschedulableForReleasing(t *testing.T) {
 // unready group reports Unschedulable, and the other condition is retired.
 func TestOnSessionClose(t *testing.T) {
 	const (
-		unsatisfied     = "Gang requirements are not satisfied."
-		affinityBlocker = "Gang requirements are not satisfied. Pod ns/p has no node satisfying node affinity."
+		pendingMember   = "1/1 tasks in gang unschedulable."
+		capacityBlocker = "1/1 tasks in gang unschedulable: insufficient HyperNode cpu capacity."
 	)
 	published := func(conditionType schedulingv1beta1.PodGroupConditionType, message string) []schedulingv1beta1.PodGroupCondition {
 		return []schedulingv1beta1.PodGroupCondition{{Type: conditionType, Status: v1.ConditionTrue, Message: message}}
@@ -127,18 +127,18 @@ func TestOnSessionClose(t *testing.T) {
 			name:         "unready group is reported for the first time",
 			memberStatus: api.Pending,
 			wantActive:   scheduling.PodGroupUnschedulableType,
-			wantMessage:  unsatisfied,
+			wantMessage:  pendingMember,
 		},
 		{
 			name:         "unready group without a new result keeps its explanation",
-			conditions:   published(schedulingv1beta1.PodGroupUnschedulableType, affinityBlocker),
+			conditions:   published(schedulingv1beta1.PodGroupUnschedulableType, capacityBlocker),
 			memberStatus: api.Pending,
 			wantActive:   scheduling.PodGroupUnschedulableType,
-			wantMessage:  affinityBlocker,
+			wantMessage:  capacityBlocker,
 		},
 		{
 			name:         "ready group retires the unschedulable explanation",
-			conditions:   published(schedulingv1beta1.PodGroupUnschedulableType, affinityBlocker),
+			conditions:   published(schedulingv1beta1.PodGroupUnschedulableType, capacityBlocker),
 			memberStatus: api.Binding,
 			wantActive:   scheduling.PodGroupScheduled,
 			wantMessage:  api.GroupReadyMessage,
@@ -148,7 +148,7 @@ func TestOnSessionClose(t *testing.T) {
 			conditions:   published(schedulingv1beta1.PodGroupScheduled, api.GroupReadyMessage),
 			memberStatus: api.Pending,
 			wantActive:   scheduling.PodGroupUnschedulableType,
-			wantMessage:  unsatisfied,
+			wantMessage:  pendingMember,
 		},
 	}
 

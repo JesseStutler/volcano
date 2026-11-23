@@ -43,14 +43,6 @@ func TestAllocateDiagnostics(t *testing.T) {
 		waiting = api.PendingGangWaiting
 		failed  = api.PendingTaskFailure
 	)
-	// affinity is the blocker of task-1 failing node affinity in hyperNode.
-	affinity := func(hyperNode, placement string) api.SchedulingBlocker {
-		return api.SchedulingBlocker{
-			Scope: api.MemberScope, Reason: api.BlockerNodeAffinity, TaskID: "ns-task-1",
-			HyperNodeName: hyperNode, PlacementDomain: placement,
-		}
-	}
-
 	tests := []struct {
 		name string
 		// minMember is the gang minimum. The Pending members are task-0, task-1 and task-2.
@@ -65,6 +57,7 @@ func TestAllocateDiagnostics(t *testing.T) {
 		// runningOn hosts a fourth, running member. It establishes the Job's placement.
 		runningOn string
 
+		wantDetails  string
 		wantBinding  int
 		wantPending  map[api.TaskID]api.PendingTaskDiagnosticKind
 		wantBlockers []api.SchedulingBlocker
@@ -85,7 +78,7 @@ func TestAllocateDiagnostics(t *testing.T) {
 			wantPending: map[api.TaskID]api.PendingTaskDiagnosticKind{
 				"ns-task-0": waiting, "ns-task-1": failed, "ns-task-2": waiting,
 			},
-			wantBlockers: []api.SchedulingBlocker{affinity("h1", ""), affinity("h2", "")},
+			wantDetails: "0/2 nodes are unavailable: 2 node affinity does not match.",
 		},
 		{
 			name:         "established placement restricts the search",
@@ -96,7 +89,7 @@ func TestAllocateDiagnostics(t *testing.T) {
 			wantPending: map[api.TaskID]api.PendingTaskDiagnosticKind{
 				"ns-task-0": waiting, "ns-task-1": failed, "ns-task-2": waiting,
 			},
-			wantBlockers: []api.SchedulingBlocker{affinity("h1", "h1")},
+			wantDetails: "In hyperNode h1: 0/1 nodes are unavailable: 1 node affinity does not match.",
 		},
 		{
 			name:         "HyperNode below the minimum resources is not searched",
@@ -108,9 +101,9 @@ func TestAllocateDiagnostics(t *testing.T) {
 			wantPending: map[api.TaskID]api.PendingTaskDiagnosticKind{
 				"ns-task-0": waiting, "ns-task-1": waiting, "ns-task-2": waiting,
 			},
+			wantDetails: "Partial node check. In hyperNode h2: 0/1 nodes are unavailable: 1 node affinity does not match.",
 			wantBlockers: []api.SchedulingBlocker{
-				{Scope: api.HyperNodeScope, Reason: api.BlockerInsufficientResources, ResourceName: v1.ResourceCPU, HyperNodeName: "h1"},
-				affinity("h2", ""),
+				{Reason: api.BlockerInsufficientResources, ResourceName: v1.ResourceCPU, HyperNodeName: "h1"},
 			},
 		},
 		{
@@ -173,6 +166,11 @@ func TestAllocateDiagnostics(t *testing.T) {
 				pending[id] = diagnostic.Kind
 			}
 			assert.Equal(t, tt.wantPending, pending)
+			assert.Equal(t, tt.wantDetails, job.PendingTaskDiagnostics["ns-task-1"].EventDetails())
+			if tt.smallNode != "" {
+				assert.Equal(t, "Waiting for PodGroup ns/peer to satisfy gang requirements.", job.TaskSchedulingCondition(job.Tasks["ns-task-1"]).Message)
+				assert.Equal(t, "3/3 tasks in gang unschedulable: insufficient HyperNode cpu capacity.", job.GroupSchedulingMessage())
+			}
 			require.NotNil(t, job.GroupDiagnostic)
 			assert.ElementsMatch(t, tt.wantBlockers, job.GroupDiagnostic.Blockers)
 		})

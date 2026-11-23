@@ -17,11 +17,8 @@ limitations under the License.
 package api
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"sort"
 	"strings"
 
@@ -40,25 +37,16 @@ const (
 
 // PendingTaskDiagnostic retains a final Pending result until session-close publication.
 type PendingTaskDiagnostic struct {
-	Kind    PendingTaskDiagnosticKind
-	Reason  string
+	Kind   PendingTaskDiagnosticKind
+	Reason string
+	// A partial fit error supplies Event details only while waiting for the gang.
 	Failure error
 }
 
-// BlockerScope identifies whether a check rejected a member or an entire domain.
-type BlockerScope string
-
-const (
-	MemberScope    BlockerScope = "Member"
-	HyperNodeScope BlockerScope = "HyperNode"
-)
-
-// SchedulingBlocker is the stable identity of a member or domain rejection.
+// SchedulingBlocker records a whole HyperNode rejected during screening.
 type SchedulingBlocker struct {
-	Scope         BlockerScope
 	Reason        string
 	ResourceName  v1.ResourceName
-	TaskID        TaskID
 	HyperNodeName string
 	// PlacementDomain is the enclosing constraint from an established placement.
 	PlacementDomain string
@@ -83,8 +71,9 @@ type GroupSchedulingDiagnostic struct {
 const (
 	// GroupReadyMessage is shared by the ready PodGroup condition and Event.
 	GroupReadyMessage = "PodGroup satisfies its gang requirements."
-	// groupUnsatisfiedMessage starts every unschedulable PodGroup explanation.
-	groupUnsatisfiedMessage = "Gang requirements are not satisfied."
+	// gangUnschedulableSummary follows the Pending and total member counts in
+	// every unschedulable PodGroup explanation.
+	gangUnschedulableSummary = "tasks in gang unschedulable"
 	// pipelinedTaskMessage explains a member that keeps its Pipeline.
 	pipelinedTaskMessage = "Waiting for resources to be released for this Pod."
 	// gangWaitingFormat takes the PodGroup namespace and name.
@@ -173,129 +162,102 @@ func (ji *JobInfo) gangWaitingMessage() string {
 	return fmt.Sprintf(gangWaitingFormat, ji.Namespace, ji.Name)
 }
 
-// blockerCause identifies one sentence of the PodGroup message. Blockers that
-// differ only by the checked HyperNode share a cause.
-type blockerCause struct {
-	scope BlockerScope
-	// pod is the namespace/name of the affected member. A HyperNode blocker leaves it empty.
-	pod      string
-	reason   string
-	resource v1.ResourceName
+// EventDetails formats the node histogram only when a Pod Event is due.
+func (d PendingTaskDiagnostic) EventDetails() string {
+	fit, ok := d.Failure.(*FitErrors)
+	if !ok || fit == nil || d.Reason == PodReasonSchedulerError {
+		return ""
+	}
+	if d.Kind == PendingGangWaiting {
+		return "Partial node check. " + fit.Error()
+	}
+	return fit.Error()
 }
 
-// blockerDomain describes where the checks behind a cause ran.
-type blockerDomain struct {
-	// searched reports that a HyperNode search found the blocker.
-	searched bool
-	// established is the placement domain shared by all checks, or empty.
-	established string
-}
-
-// GroupSchedulingMessage formats only a completed group result. A skipped attempt
-// preserves the previously published unschedulable explanation.
+// GroupSchedulingMessage explains an unready PodGroup: how many of its members
+// are Pending, and the blockers that reject a HyperNode as a whole. The failure
+// of a member stays on its Pod, so the message does not grow with the gang.
 func (ji *JobInfo) GroupSchedulingMessage() string {
-	if ji.GroupDiagnostic == nil && ji.PodGroup != nil {
-		for i := len(ji.PodGroup.Status.Conditions) - 1; i >= 0; i-- {
-			c := ji.PodGroup.Status.Conditions[i]
-			if c.Type == scheduling.PodGroupUnschedulableType && c.Status == v1.ConditionTrue && c.Message != "" {
-				return c.Message
-			}
-		}
+	summary := fmt.Sprintf("%d/%d %s", len(ji.TaskStatusIndex[Pending]), len(ji.Tasks), gangUnschedulableSummary)
+	var blockers string
+	if ji.GroupDiagnostic == nil {
+		blockers = ji.publishedGroupBlockers()
+	} else {
+		blockers = strings.Join(ji.hyperNodeBlockers(), "; ")
 	}
-	if ji.GroupDiagnostic == nil || len(ji.GroupDiagnostic.Blockers) == 0 {
-		return groupUnsatisfiedMessage
+	if blockers == "" {
+		return fmt.Sprintf("%s.", summary)
 	}
-	causes := ji.groupBlockerCauses()
-	ordered := slices.SortedFunc(maps.Keys(causes), func(a, b blockerCause) int {
-		return cmp.Or(cmp.Compare(a.scope, b.scope), cmp.Compare(a.pod, b.pod),
-			cmp.Compare(a.reason, b.reason), cmp.Compare(a.resource, b.resource))
-	})
-	messages := []string{groupUnsatisfiedMessage}
-	for _, cause := range ordered {
-		messages = append(messages, cause.sentence(causes[cause]))
-	}
-	return strings.Join(messages, " ")
+	return fmt.Sprintf("%s: %s.", summary, blockers)
 }
 
-// groupBlockerCauses merges the blockers that publish the same sentence.
-// A trial supplies context for the logs. Only an established placement
-// shared by all checks for this cause can identify a domain in the message.
-func (ji *JobInfo) groupBlockerCauses() map[blockerCause]blockerDomain {
-	causes := make(map[blockerCause]blockerDomain)
+// publishedGroupBlockers returns the blockers in the message that an earlier
+// session published. A session that reaches no new group conclusion keeps them.
+func (ji *JobInfo) publishedGroupBlockers() string {
+	if ji.PodGroup == nil {
+		return ""
+	}
+	for i := len(ji.PodGroup.Status.Conditions) - 1; i >= 0; i-- {
+		c := ji.PodGroup.Status.Conditions[i]
+		if c.Type == scheduling.PodGroupUnschedulableType && c.Status == v1.ConditionTrue {
+			_, blockers, _ := strings.Cut(c.Message, gangUnschedulableSummary+": ")
+			// Older schedulers appended the whole Job histogram, including one
+			// member's fit error. A skipped attempt cannot reuse that as a domain rejection.
+			if strings.HasPrefix(blockers, string(scheduling.PodGroupNotReady)) {
+				return ""
+			}
+			return strings.TrimSuffix(blockers, ".")
+		}
+	}
+	return ""
+}
+
+// hyperNodeBlockers describes the blockers that reject a HyperNode as a whole.
+// Candidate names are left out, so another HyperNode that fails for a reason
+// already listed keeps the message. Only an established placement shared by
+// all the HyperNodes behind a reason is named.
+func (ji *JobInfo) hyperNodeBlockers() []string {
+	established := make(map[SchedulingBlocker]string)
 	for _, blocker := range ji.GroupDiagnostic.Blockers {
-		cause := blockerCause{scope: blocker.Scope, reason: blocker.Reason, resource: blocker.ResourceName}
-		if blocker.Scope == MemberScope {
-			task := ji.Tasks[blocker.TaskID]
-			if task == nil {
-				continue
-			}
-			cause.pod = fmt.Sprintf("%s/%s", task.Namespace, task.Name)
+		cause := SchedulingBlocker{Reason: blocker.Reason, ResourceName: blocker.ResourceName}
+		if placement, seen := established[cause]; !seen {
+			established[cause] = blocker.PlacementDomain
+		} else if placement != blocker.PlacementDomain {
+			established[cause] = ""
 		}
-		domain, exists := causes[cause]
-		if !exists {
-			domain.established = blocker.PlacementDomain
-		} else if domain.established != blocker.PlacementDomain {
-			domain.established = ""
-		}
-		domain.searched = domain.searched || blocker.HyperNodeName != ""
-		causes[cause] = domain
 	}
-	return causes
+	blockers := make([]string, 0, len(established))
+	for cause, placement := range established {
+		blocker := hyperNodeBlockerText(cause)
+		if placement != "" {
+			blocker = fmt.Sprintf("%s within HyperNode %s", blocker, placement)
+		}
+		blockers = append(blockers, blocker)
+	}
+	sort.Strings(blockers)
+	return blockers
 }
 
-// sentence explains the cause and where its checks ran.
-func (c blockerCause) sentence(domain blockerDomain) string {
-	switch {
-	case domain.established != "":
-		return fmt.Sprintf("%s within HyperNode %s.", c.explanation(), domain.established)
-	case c.scope == MemberScope && domain.searched:
-		return fmt.Sprintf("%s within the checked HyperNodes.", c.explanation())
-	default:
-		return fmt.Sprintf("%s.", c.explanation())
-	}
-}
-
-// explanation describes what failed, without the scope of the checks.
-func (c blockerCause) explanation() string {
-	resource := c.resource
-	if resource == "" {
-		resource = "resource"
-	}
-	if c.scope == HyperNodeScope {
-		if c.reason == BlockerInsufficientResources {
-			return fmt.Sprintf("Insufficient HyperNode %s capacity", resource)
-		}
+// hyperNodeBlockerText describes why a HyperNode was rejected as a whole.
+func hyperNodeBlockerText(blocker SchedulingBlocker) string {
+	if blocker.Reason != BlockerInsufficientResources {
 		return "HyperNode placement requirements are not satisfied"
 	}
-	switch c.reason {
-	case BlockerInsufficientResources:
-		return fmt.Sprintf("Pod %s has insufficient %s capacity", c.pod, resource)
-	case BlockerNodeAffinity:
-		return fmt.Sprintf("Pod %s has no node satisfying node affinity", c.pod)
-	case BlockerTaintToleration:
-		return fmt.Sprintf("Pod %s has no node with tolerated taints", c.pod)
-	case BlockerPodAffinity:
-		return fmt.Sprintf("Pod %s has no node satisfying Pod affinity constraints", c.pod)
-	case BlockerPlacementRejected:
-		return fmt.Sprintf("Pod %s does not satisfy placement requirements", c.pod)
-	default:
-		return fmt.Sprintf("Pod %s does not satisfy scheduling predicates", c.pod)
+	if blocker.ResourceName == "" {
+		return "insufficient HyperNode resource capacity"
 	}
+	return fmt.Sprintf("insufficient HyperNode %s capacity", blocker.ResourceName)
 }
 
 // taskFailureMessage explains why no node fits the Pod. Node totals, per-reason
-// counts and candidate names stay in the logs, so another node that fails for
+// counts are formatted separately for the Event. Another node that fails for
 // the same reason leaves the Pod condition unchanged.
 func taskFailureMessage(failure error) string {
 	fit, ok := failure.(*FitErrors)
 	if !ok {
 		return failure.Error()
 	}
-	var constraints []string
-	for category := range fit.failureCategories() {
-		constraints = append(constraints, taskConstraint(category))
-	}
-	sort.Strings(constraints)
+	constraints := fit.failureCategories()
 	last := len(constraints) - 1
 	if last == 0 {
 		return fmt.Sprintf("No eligible node satisfies this Pod's %s.", constraints[0])
@@ -304,13 +266,13 @@ func taskFailureMessage(failure error) string {
 }
 
 // taskConstraint names the Pod constraint that a failure category violates.
-func taskConstraint(category SchedulingBlocker) string {
-	switch category.Reason {
+func taskConstraint(reason, resource string) string {
+	switch reason {
 	case BlockerInsufficientResources:
-		if category.ResourceName == "" {
+		if resource == "" {
 			return "resource requests"
 		}
-		return fmt.Sprintf("%s request", category.ResourceName)
+		return fmt.Sprintf("%s request", resource)
 	case BlockerNodeAffinity:
 		return "node affinity"
 	case BlockerTaintToleration:
@@ -375,30 +337,36 @@ func (f *FitErrors) CoversNodes(nodes []*NodeInfo) bool {
 
 // failureCategories classifies node rejections by predicate identity and
 // resource dimension, never by trial node name.
-func (f *FitErrors) failureCategories() map[SchedulingBlocker]struct{} {
-	keys := make(map[SchedulingBlocker]struct{})
+func (f *FitErrors) failureCategories() []string {
+	type category struct {
+		reason, resource string
+	}
+	categories := make(map[category]struct{})
 	if f != nil {
 		for _, node := range f.nodes {
 			for _, status := range node.Status {
 				if status == nil {
 					continue
 				}
-				key := SchedulingBlocker{Scope: MemberScope, Reason: blockerReason(status)}
+				reason := blockerReason(status)
 				if len(status.InsufficientResources) == 0 {
-					keys[key] = struct{}{}
-					continue
+					categories[category{reason: reason}] = struct{}{}
 				}
 				for _, resource := range status.InsufficientResources {
-					key.ResourceName = v1.ResourceName(resource)
-					keys[key] = struct{}{}
+					categories[category{reason: reason, resource: resource}] = struct{}{}
 				}
 			}
 		}
 	}
-	if len(keys) == 0 {
-		keys[SchedulingBlocker{Scope: MemberScope, Reason: BlockerPredicateRejected}] = struct{}{}
+	if len(categories) == 0 {
+		return []string{taskConstraint(BlockerPredicateRejected, "")}
 	}
-	return keys
+	constraints := make([]string, 0, len(categories))
+	for key := range categories {
+		constraints = append(constraints, taskConstraint(key.reason, key.resource))
+	}
+	sort.Strings(constraints)
+	return constraints
 }
 
 // blockerReason maps a predicate status to the reason published for it.
@@ -415,17 +383,6 @@ func blockerReason(status *Status) string {
 	default:
 		return BlockerPredicateRejected
 	}
-}
-
-// SchedulingBlockers uses predicate identities and resource dimensions, never trial node names.
-func (f *FitErrors) SchedulingBlockers(id TaskID, domain string) []SchedulingBlocker {
-	categories := f.failureCategories()
-	result := make([]SchedulingBlocker, 0, len(categories))
-	for key := range categories {
-		key.TaskID, key.HyperNodeName = id, domain
-		result = append(result, key)
-	}
-	return result
 }
 
 // RecordGangWaiting replaces failures for members whose placements were tried

@@ -49,20 +49,17 @@ func newCandidateDiagnostics() *candidateDiagnostics {
 	}
 }
 
-// recordFailure keeps the fit errors of a member that found no node in this
-// candidate, and the group blockers they stand for.
+// recordFailure snapshots a member's checks before the candidate is rolled back.
 func (d *candidateDiagnostics) recordFailure(task *api.TaskInfo, fit *api.FitErrors, domain string) {
 	if fit == nil {
 		return
 	}
-	klog.V(4).InfoS("Task has no feasible node in candidate", "task", klog.KRef(task.Namespace, task.Name), "hyperNode", domain, "fitErrors", fit)
-	d.taskFailures[task.UID] = api.PendingTaskDiagnostic{Kind: api.PendingTaskFailure, Reason: api.PodReasonUnschedulable, Failure: fit.Clone()}
-	if domain == framework.ClusterTopHyperNode {
-		domain = ""
+	snapshot := fit.Clone()
+	if domain != framework.ClusterTopHyperNode {
+		snapshot.SetHyperNode(domain)
 	}
-	for _, blocker := range fit.SchedulingBlockers(task.UID, domain) {
-		d.blockers[blocker] = struct{}{}
-	}
+	klog.V(5).InfoS("Task has no feasible node in candidate", "task", klog.KRef(task.Namespace, task.Name), "hyperNode", domain, "fitErrors", snapshot)
+	d.taskFailures[task.UID] = api.PendingTaskDiagnostic{Kind: api.PendingTaskFailure, Reason: api.PodReasonUnschedulable, Failure: snapshot}
 }
 
 // recordQueueRejection explains a member that its queue cannot admit.
@@ -103,7 +100,7 @@ func (d *candidateDiagnostics) recordStatement(stmt *framework.Statement) {
 
 // recordHyperNodeBlocker notes that a HyperNode was rejected as a whole.
 func (d *candidateDiagnostics) recordHyperNodeBlocker(reason string, resource v1.ResourceName, hyperNode string) {
-	d.blockers[api.SchedulingBlocker{Scope: api.HyperNodeScope, Reason: reason, ResourceName: resource, HyperNodeName: hyperNode}] = struct{}{}
+	d.blockers[api.SchedulingBlocker{Reason: reason, ResourceName: resource, HyperNodeName: hyperNode}] = struct{}{}
 }
 
 // merge adds the results of another candidate, or of a SubJob within this one.
@@ -177,8 +174,8 @@ func (d *candidateDiagnostics) apply(ssn *framework.Session, job *api.JobInfo) {
 	if !ssn.JobReady(job) && !ssn.JobPipelined(job) {
 		for blocker := range d.blockers {
 			// The PodGroup message leaves candidate HyperNode names out. Keep them here.
-			klog.V(4).InfoS("Group scheduling blocker", "job", klog.KRef(job.Namespace, job.Name), "scope", blocker.Scope,
-				"reason", blocker.Reason, "resource", blocker.ResourceName, "task", blocker.TaskID, "hyperNode", blocker.HyperNodeName)
+			klog.V(4).InfoS("Group scheduling blocker", "job", klog.KRef(job.Namespace, job.Name),
+				"reason", blocker.Reason, "resource", blocker.ResourceName, "hyperNode", blocker.HyperNodeName)
 			job.GroupDiagnostic.Blockers = append(job.GroupDiagnostic.Blockers, blocker)
 		}
 	}
@@ -226,7 +223,12 @@ func (d *candidateDiagnostics) applyTask(job *api.JobInfo, id api.TaskID, placed
 	case failed && !placed && d.coversTask(id, fit):
 		job.SetPendingTaskDiagnostic(id, failure)
 	case d.err == nil:
-		job.SetPendingTaskDiagnostic(id, api.PendingTaskDiagnostic{Kind: api.PendingGangWaiting})
+		waiting := api.PendingTaskDiagnostic{Kind: api.PendingGangWaiting}
+		if !placed && fit != nil {
+			// A partial check can explain the Event, but cannot establish a Pod-wide failure.
+			waiting.Failure = fit
+		}
+		job.SetPendingTaskDiagnostic(id, waiting)
 	}
 }
 
@@ -345,7 +347,7 @@ func establishedDomain(ssn *framework.Session, placement string, topology *sched
 // Ancestors are ordered finest first, so overlapping Job and SubJob
 // constraints report the narrower established scope.
 func (d *candidateDiagnostics) markEstablishedDomain(ssn *framework.Session, jobDomain, subJobDomain string) {
-	if d == nil || (jobDomain == "" && subJobDomain == "") {
+	if d == nil || len(d.blockers) == 0 || (jobDomain == "" && subJobDomain == "") {
 		return
 	}
 	marked := make(map[api.SchedulingBlocker]struct{}, len(d.blockers))

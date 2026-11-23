@@ -25,6 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"volcano.sh/apis/pkg/apis/scheduling"
 )
 
 // nodeStatuses builds the fit errors of a task from the status that rejected it on each node.
@@ -199,7 +202,7 @@ func TestJobInfoCloneResetsDiagnostics(t *testing.T) {
 	job := NewJobInfo("ns/job")
 	job.SetPendingTaskDiagnostic("a", PendingTaskDiagnostic{Kind: PendingGangWaiting})
 	job.GroupDiagnostic = &GroupSchedulingDiagnostic{
-		Blockers: []SchedulingBlocker{{Scope: MemberScope, Reason: BlockerNodeAffinity, TaskID: "a"}},
+		Blockers: []SchedulingBlocker{{Reason: BlockerPlacementRejected, HyperNodeName: "rack"}},
 	}
 
 	next := job.Clone()
@@ -208,73 +211,143 @@ func TestJobInfoCloneResetsDiagnostics(t *testing.T) {
 	assert.Nil(t, next.GroupDiagnostic)
 }
 
-func TestGroupSchedulingMessage(t *testing.T) {
-	const (
-		gpu = v1.ResourceName("nvidia.com/gpu")
-		// searchedRacks exceeds any realistic message budget if the racks were listed.
-		searchedRacks = 100
-
-		searchedMessage    = "Gang requirements are not satisfied. Insufficient HyperNode nvidia.com/gpu capacity. Pod ns/a has no node satisfying node affinity within the checked HyperNodes."
-		establishedMessage = "Gang requirements are not satisfied. Pod ns/a has no node satisfying node affinity within HyperNode zone."
-	)
-	task := NewTaskInfo(&v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "a", Name: "a", Namespace: "ns"}})
-	// affinity is the member blocker found in hyperNode, inside the established placement if any.
-	affinity := func(hyperNode, placement string) SchedulingBlocker {
-		return SchedulingBlocker{Scope: MemberScope, Reason: BlockerNodeAffinity, TaskID: task.UID, HyperNodeName: hyperNode, PlacementDomain: placement}
-	}
-	capacity := func(hyperNode string) SchedulingBlocker {
-		return SchedulingBlocker{Scope: HyperNodeScope, Reason: BlockerInsufficientResources, ResourceName: gpu, HyperNodeName: hyperNode}
-	}
-	manyRacks := []SchedulingBlocker{capacity("rack-0")}
-	for i := 1; i <= searchedRacks; i++ {
-		manyRacks = append(manyRacks, affinity(fmt.Sprintf("rack-%d", i), ""))
-	}
+func TestPendingTaskDiagnosticEventDetails(t *testing.T) {
+	affinity := &Status{Plugin: BlockerNodeAffinity, Reason: nodeAffinity}
 
 	tests := []struct {
-		name     string
-		blockers []SchedulingBlocker
-		want     string
+		name       string
+		diagnostic PendingTaskDiagnostic
+		want       string
 	}{
 		{
-			name: "no blocker recorded",
-			want: "Gang requirements are not satisfied.",
+			name: "own fit error reports its node counts",
+			diagnostic: PendingTaskDiagnostic{
+				Kind: PendingTaskFailure, Reason: PodReasonUnschedulable,
+				Failure: nodeStatuses(map[string]*Status{"n1": affinity, "n2": affinity}),
+			},
+			want: "0/2 nodes are unavailable: 2 node(s) didn't match Pod's node affinity/selector.",
 		},
 		{
-			name:     "member failure without HyperNodes",
-			blockers: []SchedulingBlocker{affinity("", "")},
-			want:     "Gang requirements are not satisfied. Pod ns/a has no node satisfying node affinity.",
+			name:       "member waiting for the gang has no details",
+			diagnostic: PendingTaskDiagnostic{Kind: PendingGangWaiting},
 		},
 		{
-			name:     "candidate HyperNodes are not listed",
-			blockers: []SchedulingBlocker{affinity("h1", ""), affinity("h2", ""), capacity("h0")},
-			want:     searchedMessage,
-		},
-		{
-			name:     "another failed HyperNode and a different order keep the message",
-			blockers: []SchedulingBlocker{capacity("h3"), affinity("h2", ""), capacity("h0"), affinity("h4", ""), affinity("h1", "")},
-			want:     searchedMessage,
-		},
-		{
-			name:     "many candidate HyperNodes with the same blockers",
-			blockers: manyRacks,
-			want:     searchedMessage,
-		},
-		{
-			name:     "established placement names the enclosing HyperNode",
-			blockers: []SchedulingBlocker{affinity("rack-a", "zone"), affinity("rack-b", "zone")},
-			want:     establishedMessage,
-		},
-		{
-			name:     "a check outside the established placement names no HyperNode",
-			blockers: []SchedulingBlocker{affinity("rack-a", "zone"), affinity("other", "")},
-			want:     "Gang requirements are not satisfied. Pod ns/a has no node satisfying node affinity within the checked HyperNodes.",
+			name: "explicit failure has no details",
+			diagnostic: PendingTaskDiagnostic{
+				Kind: PendingTaskFailure, Reason: PodReasonSchedulerError, Failure: errors.New("binding failed"),
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			job := NewJobInfo("ns/job", task)
-			job.GroupDiagnostic = &GroupSchedulingDiagnostic{Blockers: tt.blockers}
+			assert.Equal(t, tt.want, tt.diagnostic.EventDetails())
+		})
+	}
+}
+
+// gpuCapacityBlocker is the blocker of hyperNode lacking GPU capacity.
+func gpuCapacityBlocker(hyperNode, placement string) SchedulingBlocker {
+	return SchedulingBlocker{Reason: BlockerInsufficientResources, ResourceName: "nvidia.com/gpu", HyperNodeName: hyperNode, PlacementDomain: placement}
+}
+
+func TestGroupSchedulingMessage(t *testing.T) {
+	const (
+		// searchedRacks would exceed any message budget if the racks were listed.
+		searchedRacks = 100
+
+		gpuShortage = "3/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity."
+	)
+	placementRejected := SchedulingBlocker{Reason: BlockerPlacementRejected, HyperNodeName: "h5"}
+	manyRacks := []SchedulingBlocker{}
+	for i := 0; i < searchedRacks; i++ {
+		rack := fmt.Sprintf("rack-%d", i)
+		manyRacks = append(manyRacks, gpuCapacityBlocker(rack, ""))
+	}
+
+	tests := []struct {
+		name string
+		// runningMembers of the three members are Running. The others are Pending.
+		runningMembers int
+		// published is the message of the Unschedulable condition from an earlier session.
+		published string
+		// diagnostic is nil when this session reached no new group conclusion.
+		diagnostic *GroupSchedulingDiagnostic
+		want       string
+	}{
+		{
+			name:       "no blocker recorded",
+			diagnostic: &GroupSchedulingDiagnostic{},
+			want:       "3/3 tasks in gang unschedulable.",
+		},
+		{
+			name:           "only Pending members are counted",
+			runningMembers: 1,
+			diagnostic:     &GroupSchedulingDiagnostic{},
+			want:           "2/3 tasks in gang unschedulable.",
+		},
+		{
+			name:       "candidate HyperNodes are not listed",
+			diagnostic: &GroupSchedulingDiagnostic{Blockers: []SchedulingBlocker{gpuCapacityBlocker("h0", "")}},
+			want:       gpuShortage,
+		},
+		{
+			name:       "many candidate HyperNodes with the same blockers",
+			diagnostic: &GroupSchedulingDiagnostic{Blockers: manyRacks},
+			want:       gpuShortage,
+		},
+		{
+			name:       "blockers are sorted",
+			diagnostic: &GroupSchedulingDiagnostic{Blockers: []SchedulingBlocker{gpuCapacityBlocker("h3", ""), placementRejected, gpuCapacityBlocker("h0", "")}},
+			want:       "3/3 tasks in gang unschedulable: HyperNode placement requirements are not satisfied; insufficient HyperNode nvidia.com/gpu capacity.",
+		},
+		{
+			name:       "established placement names the enclosing HyperNode",
+			diagnostic: &GroupSchedulingDiagnostic{Blockers: []SchedulingBlocker{gpuCapacityBlocker("rack-a", "zone"), gpuCapacityBlocker("rack-b", "zone")}},
+			want:       "3/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity within HyperNode zone.",
+		},
+		{
+			name:       "a HyperNode outside the established placement names no HyperNode",
+			diagnostic: &GroupSchedulingDiagnostic{Blockers: []SchedulingBlocker{gpuCapacityBlocker("rack-a", "zone"), gpuCapacityBlocker("other", "")}},
+			want:       gpuShortage,
+		},
+		{
+			name: "no new conclusion and nothing published",
+			want: "3/3 tasks in gang unschedulable.",
+		},
+		{
+			name:      "a skipped session drops the legacy task histogram",
+			published: "1/3 tasks in gang unschedulable: pod group is not ready, 3 Pending, 3 minAvailable. Node: task-a: 0/5 nodes are unavailable",
+			want:      "3/3 tasks in gang unschedulable.",
+		},
+		{
+			name:           "no new conclusion keeps the published blockers with the current count",
+			runningMembers: 1,
+			published:      gpuShortage,
+			want:           "2/3 tasks in gang unschedulable: insufficient HyperNode nvidia.com/gpu capacity.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var members []*TaskInfo
+			for i, name := range []string{"a", "b", "c"} {
+				phase := v1.PodPending
+				if i < tt.runningMembers {
+					phase = v1.PodRunning
+				}
+				members = append(members, NewTaskInfo(&v1.Pod{
+					ObjectMeta: metav1.ObjectMeta{UID: types.UID(name), Name: name, Namespace: "ns"},
+					Status:     v1.PodStatus{Phase: phase},
+				}))
+			}
+			job := NewJobInfo("ns/job", members...)
+			job.GroupDiagnostic = tt.diagnostic
+			if tt.published != "" {
+				job.PodGroup = &PodGroup{PodGroup: scheduling.PodGroup{Status: scheduling.PodGroupStatus{
+					Conditions: []scheduling.PodGroupCondition{{Type: scheduling.PodGroupUnschedulableType, Status: v1.ConditionTrue, Message: tt.published}},
+				}}}
+			}
 
 			assert.Equal(t, tt.want, job.GroupSchedulingMessage())
 		})

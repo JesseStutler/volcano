@@ -19,6 +19,7 @@ package hypernode
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -78,6 +79,7 @@ var _ = Describe("HyperNode scheduling diagnostics", Ordered, Serial, Label("sch
 		waiting := fmt.Sprintf("Waiting for PodGroup %s/%s to satisfy gang requirements.", ctx.Namespace, pg.Name)
 		// The Pod's own failure names its category, without node counts.
 		ownFailure := "No eligible node satisfies this Pod's node affinity."
+		groupUnschedulable := "3/3 tasks in gang unschedulable."
 
 		// Event writes are asynchronous. Wait for each expected Event before taking
 		// the baseline so first publication is outside the steady-state window.
@@ -93,15 +95,22 @@ var _ = Describe("HyperNode scheduling diagnostics", Ordered, Serial, Label("sch
 					message = condition.Message
 				}
 			}
-			g.Expect(message).To(ContainSubstring(fmt.Sprintf("Pod %s/a has no node satisfying node affinity within the checked HyperNodes.", ctx.Namespace)))
-			// Candidate HyperNode names stay in the scheduler logs.
-			g.Expect(message).NotTo(ContainSubstring(topology.rackA))
-			g.Expect(message).NotTo(ContainSubstring(topology.rackB))
-			g.Expect(message).NotTo(ContainSubstring(thirdRack))
+			// The PodGroup counts the Pending members. The member's failure stays on
+			// its Pod, and candidate HyperNode names stay out of the message.
+			g.Expect(message).To(Equal(groupUnschedulable))
 			state["group"] = message
 			state["groupVersion"] = group.ResourceVersion
-			events, err := ctx.Kubeclient.CoreV1().Events(ctx.Namespace).List(context.TODO(), metav1.ListOptions{FieldSelector: "reason=FailedScheduling"})
+			events, err := ctx.Kubeclient.CoreV1().Events(ctx.Namespace).List(context.TODO(), metav1.ListOptions{})
 			g.Expect(err).NotTo(HaveOccurred())
+			groupEvent := false
+			for _, event := range events.Items {
+				if event.InvolvedObject.UID == group.UID && event.Reason == string(scheduling.PodGroupUnschedulableType) {
+					g.Expect(event.Message).NotTo(ContainSubstring("Details:"))
+					state["event/"+event.Name] = event.ResourceVersion
+					groupEvent = groupEvent || event.Message == message
+				}
+			}
+			g.Expect(groupEvent).To(BeTrue(), "waiting for the PodGroup warning")
 			for _, original := range []*v1.Pod{a, b, c} {
 				pod, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(context.TODO(), original.Name, metav1.GetOptions{})
 				g.Expect(err).NotTo(HaveOccurred())
@@ -118,10 +127,12 @@ var _ = Describe("HyperNode scheduling diagnostics", Ordered, Serial, Label("sch
 				state[pod.Name] = pod.ResourceVersion
 				found := false
 				for _, event := range events.Items {
-					if event.InvolvedObject.UID == pod.UID {
+					if event.InvolvedObject.UID == pod.UID && event.Reason == "FailedScheduling" {
 						state["event/"+event.Name] = event.ResourceVersion
-						if event.Message == condition.Message {
-							found = true
+						if pod.Name == "a" {
+							found = found || (strings.HasPrefix(event.Message, ownFailure+" Details: ") && strings.Contains(event.Message, "nodes are unavailable"))
+						} else {
+							found = found || event.Message == waiting
 						}
 					}
 				}
@@ -153,9 +164,8 @@ var _ = Describe("HyperNode scheduling diagnostics", Ordered, Serial, Label("sch
 					message = cond.Message
 				}
 			}
-			g.Expect(message).NotTo(Equal(groupMessage))
-			g.Expect(message).To(ContainSubstring(fmt.Sprintf("Pod %s/c ", ctx.Namespace)))
-			g.Expect(message).NotTo(ContainSubstring(fmt.Sprintf("Pod %s/a ", ctx.Namespace)))
+			// The failing member changed, and the PodGroup message stays the same.
+			g.Expect(message).To(Equal(groupMessage))
 			for _, name := range []string{"a", "b", "c"} {
 				pod, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(context.TODO(), name, metav1.GetOptions{})
 				g.Expect(err).NotTo(HaveOccurred())
