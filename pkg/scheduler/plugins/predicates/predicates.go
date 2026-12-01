@@ -120,16 +120,33 @@ type PredicatesPlugin struct {
 	PreBindPlugins      map[string]fwk.PreBindPlugin
 	ScorePlugins        map[string]nodescore.BaseScorePlugin
 	ScoreWeights        map[string]int // Weight for each score plugin
-	FilterOrder         []string
+
+	// FilterOrder lists all registered filters in order. Predicate evaluates the
+	// cache-stable subset first, then uses this order for the remaining filters.
+	FilterOrder []string
+
+	// SimulateFilterOrder is the subset of FilterOrder that topology-aware
+	// preemption reruns as it removes or reprieves victims on a candidate node.
+	// NodePorts checks occupied ports, InterPodAffinity and PodTopologySpread
+	// depend on pod placement, and NodeVolumeLimits and VolumeRestrictions
+	// account for volumes used by other pods. DynamicResources also needs a
+	// recheck because its Unschedulable status allows the node into the candidate set
+	// even when the incoming pod's resource claims cannot be satisfied.
+	//
+	// Candidate selection already checks NodeUnschedulable, NodeAffinity,
+	// TaintToleration and NodeDeclaredFeatures against node properties, and
+	// VolumeZone and VolumeBinding against volume topology and binding state.
+	// Adding or removing a simulated victim leaves those inputs unchanged.
 	SimulateFilterOrder []string
-	StableFilterOrder   []string
-	PreFilterOrder      []string
-	PreScoreOrder       []string
-	ReserveOrder        []string
-	PreBindOrder        []string
-	ScoreOrder          []string
-	PredicateCache      *predicateCache
-	Handle              fwk.Handle
+
+	StableFilterOrder []string
+	PreFilterOrder    []string
+	PreScoreOrder     []string
+	ReserveOrder      []string
+	PreBindOrder      []string
+	ScoreOrder        []string
+	PredicateCache    *predicateCache
+	Handle            fwk.Handle
 }
 
 // New return predicate plugin
@@ -349,7 +366,6 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		k8sNodeInfo := k8sframework.NewNodeInfo(node.Pods()...)
 		k8sNodeInfo.SetNode(node.Node)
 
-		// Run pod-dependent filters against the simulated node and cycle state.
 		for _, name := range pp.SimulateFilterOrder {
 			plugin, exists := pp.FilterPlugins[name]
 			if !exists || handleSkipPredicatePlugin(cycleState, name) {
