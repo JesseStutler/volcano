@@ -31,12 +31,12 @@ import (
 	e2eutil "volcano.sh/volcano/test/e2e/util"
 )
 
-type preemptFilterCase struct {
+type victimSelectionCase struct {
 	configure     func(ns string, holder, incoming *v1.Pod)
 	expectBlocked bool
 }
 
-var _ = Describe("Topology-aware preemption filters", Ordered, ContinueOnFailure, Serial, func() {
+var _ = Describe("Topology-aware preemption victim selection", Ordered, ContinueOnFailure, Serial, func() {
 	var cmc *e2eutil.ConfigMapCase
 
 	BeforeAll(func() {
@@ -54,7 +54,7 @@ var _ = Describe("Topology-aware preemption filters", Ordered, ContinueOnFailure
 		}
 	})
 
-	DescribeTable("checks candidate constraints and reprieves unrelated pods", func(tc preemptFilterCase) {
+	DescribeTable("checks candidate constraints and reprieves unrelated pods", func(tc victimSelectionCase) {
 		ctx := e2eutil.InitTestContext(e2eutil.Options{
 			PriorityClasses: map[string]int32{
 				"filter-low":    10,
@@ -71,17 +71,17 @@ var _ = Describe("Topology-aware preemption filters", Ordered, ContinueOnFailure
 
 		// Priority makes the unrelated pod the first tentative victim. With enough
 		// CPU for all three pods, only the conflicting holder should be evicted.
-		unrelatedSpec := newPreemptFilterPod(ctx.Namespace, "unrelated", "filter-low", node, req)
-		holderSpec := newPreemptFilterPod(ctx.Namespace, "holder", "filter-holder", node, req)
-		incomingSpec := newPreemptFilterPod(ctx.Namespace, "incoming", "filter-high", node, req)
+		unrelatedSpec := newPreemptionPod(ctx.Namespace, "unrelated", "filter-low", node, req)
+		holderSpec := newPreemptionPod(ctx.Namespace, "holder", "filter-holder", node, req)
+		incomingSpec := newPreemptionPod(ctx.Namespace, "incoming", "filter-high", node, req)
 		tc.configure(ctx.Namespace, holderSpec, incomingSpec)
 
-		unrelated := createPreemptFilterPod(bg, ctx, unrelatedSpec)
-		holder := createPreemptFilterPod(bg, ctx, holderSpec)
-		waitPreemptFilterPodReady(bg, ctx, unrelated)
-		waitPreemptFilterPodReady(bg, ctx, holder)
+		unrelated := createPreemptionPod(bg, ctx, unrelatedSpec)
+		holder := createPreemptionPod(bg, ctx, holderSpec)
+		waitForOriginalPodReady(bg, ctx, unrelated)
+		waitForOriginalPodReady(bg, ctx, holder)
 
-		incoming := createPreemptFilterPod(bg, ctx, incomingSpec)
+		incoming := createPreemptionPod(bg, ctx, incomingSpec)
 		if tc.expectBlocked {
 			Eventually(func() (bool, error) {
 				events, err := ctx.Kubeclient.CoreV1().Events(ctx.Namespace).List(bg, metav1.ListOptions{})
@@ -96,7 +96,7 @@ var _ = Describe("Topology-aware preemption filters", Ordered, ContinueOnFailure
 				return false, nil
 			}, time.Minute, time.Second).Should(BeTrue())
 		} else {
-			waitPreemptFilterPodReady(bg, ctx, incoming)
+			waitForOriginalPodReady(bg, ctx, incoming)
 			Eventually(func() bool {
 				_, err := ctx.Kubeclient.CoreV1().Pods(ctx.Namespace).Get(bg, holder.Name, metav1.GetOptions{})
 				return apierrors.IsNotFound(err)
@@ -113,13 +113,13 @@ var _ = Describe("Topology-aware preemption filters", Ordered, ContinueOnFailure
 			}
 		}, 10*time.Second, time.Second).Should(Succeed())
 	},
-		Entry("evicts the hostPort holder and keeps the unrelated lower-priority pod", preemptFilterCase{
+		Entry("evicts the hostPort holder and keeps the unrelated lower-priority pod", victimSelectionCase{
 			configure: func(_ string, holder, incoming *v1.Pod) {
 				setHostPort(holder, 29091)
 				setHostPort(incoming, 29091)
 			},
 		}),
-		Entry("fixes topology spread and keeps the unrelated lower-priority pod", preemptFilterCase{
+		Entry("fixes topology spread and keeps the unrelated lower-priority pod", victimSelectionCase{
 			configure: func(_ string, holder, incoming *v1.Pod) {
 				// Node affinity limits eligible domains to one; minDomains=2 makes the
 				// global minimum zero, so the matching holder must be evicted.
@@ -138,7 +138,7 @@ var _ = Describe("Topology-aware preemption filters", Ordered, ContinueOnFailure
 				}
 			},
 		}),
-		Entry("keeps both pods when the incoming pod fails node affinity", preemptFilterCase{
+		Entry("keeps both pods when the incoming pod fails node affinity", victimSelectionCase{
 			configure: func(ns string, holder, incoming *v1.Pod) {
 				// Share a hostPort so preemption would evict holder if candidate selection
 				// failed to reject the node on the unsatisfiable node selector.
@@ -180,7 +180,7 @@ func enableTopologyAwarePreemptionConfig(sc *e2eutil.SchedulerConfiguration) boo
 	return true
 }
 
-func newPreemptFilterPod(namespace, name, priority, node string, req v1.ResourceList) *v1.Pod {
+func newPreemptionPod(namespace, name, priority, node string, req v1.ResourceList) *v1.Pod {
 	grace := int64(1)
 	return &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -233,7 +233,7 @@ func setHostPort(pod *v1.Pod, port int32) {
 	}
 }
 
-func createPreemptFilterPod(ctx context.Context, tc *e2eutil.TestContext, pod *v1.Pod) *v1.Pod {
+func createPreemptionPod(ctx context.Context, tc *e2eutil.TestContext, pod *v1.Pod) *v1.Pod {
 	_, err := tc.Vcclient.SchedulingV1beta1().PodGroups(tc.Namespace).Create(ctx, &schedulingv1beta1.PodGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: tc.Namespace},
 		Spec: schedulingv1beta1.PodGroupSpec{
@@ -249,7 +249,7 @@ func createPreemptFilterPod(ctx context.Context, tc *e2eutil.TestContext, pod *v
 	return created
 }
 
-func waitPreemptFilterPodReady(ctx context.Context, tc *e2eutil.TestContext, pod *v1.Pod) {
+func waitForOriginalPodReady(ctx context.Context, tc *e2eutil.TestContext, pod *v1.Pod) {
 	Eventually(func(g Gomega) {
 		current, err := tc.Kubeclient.CoreV1().Pods(tc.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 		g.Expect(err).NotTo(HaveOccurred())
