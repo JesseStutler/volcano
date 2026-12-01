@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	fwk "k8s.io/kube-scheduler/framework"
+	upstreamcache "k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
@@ -65,21 +66,27 @@ func BenchmarkSnapshotIsPVCUsedByPods(b *testing.B) {
 	for _, nodeCount := range []int{100, 1000, 5000, 10000} {
 		for _, tc := range cases {
 			b.Run(fmt.Sprintf("nodes=%d/%s", nodeCount, tc.name), func(b *testing.B) {
-				nodes := make(map[string]fwk.NodeInfo, nodeCount)
+				nodes := make([]*v1.Node, 0, nodeCount)
+				var pods []*v1.Pod
+				nodeInfos := make(map[string]fwk.NodeInfo, nodeCount)
 				for i := range nodeCount {
 					name := fmt.Sprintf("node-%d", i)
-					node := framework.NewNodeInfo()
-					node.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+					node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+					info := framework.NewNodeInfo()
+					info.SetNode(node)
+					nodes = append(nodes, node)
+					nodeInfos[name] = info
 					for j := range tc.claimsPerNode {
 						claim := fmt.Sprintf("data-%d-%d", i, j)
-						node.AddPod(newBenchmarkPodWithPVC(claim, name, claim))
+						pod := newBenchmarkPodWithPVC(claim, name, claim)
+						pods = append(pods, pod)
+						info.AddPod(pod)
 					}
-					nodes[name] = node
 				}
 
-				snapshot := NewSnapshot(nodes)
+				volcano := NewSnapshot(nodeInfos)
 				if tc.hit != "" {
-					list, err := snapshot.List()
+					list, err := volcano.List()
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -87,22 +94,28 @@ func BenchmarkSnapshotIsPVCUsedByPods(b *testing.B) {
 					if tc.hit == "last" {
 						index = len(list) - 1
 					}
-					// Use the actual snapshot order, which is independent of map iteration order.
-					node := list[index].(*framework.NodeInfo)
-					node.AddPod(newBenchmarkPodWithPVC("holder", node.Node().Name, "target"))
+					info := list[index].(*framework.NodeInfo)
+					holder := newBenchmarkPodWithPVC("holder", info.Node().Name, "target")
+					info.AddPod(holder)
+					pods = append(pods, holder)
 				}
-
-				want := tc.hit != ""
-				if got := snapshot.IsPVCUsedByPods("default/target"); got != want {
-					b.Fatalf("got %t, want %t", got, want)
-				}
-
-				b.ReportAllocs()
-				b.ResetTimer()
-				for b.Loop() {
-					if snapshot.IsPVCUsedByPods("default/target") != want {
-						b.Fatal("PVC usage changed")
-					}
+				upstream := upstreamcache.NewSnapshot(pods, nodes)
+				for _, impl := range []struct {
+					name     string
+					snapshot fwk.StorageInfoLister
+				}{
+					{"Volcano", volcano},
+					{"KubeScheduler", upstream},
+				} {
+					b.Run(impl.name, func(b *testing.B) {
+						want := tc.hit != ""
+						b.ReportAllocs()
+						for b.Loop() {
+							if impl.snapshot.IsPVCUsedByPods("default/target") != want {
+								b.Fatal("unexpected PVC usage")
+							}
+						}
+					})
 				}
 			})
 		}
