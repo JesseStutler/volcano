@@ -125,14 +125,15 @@ type PredicatesPlugin struct {
 	// cache-stable subset first, then uses this order for the remaining filters.
 	FilterOrder []string
 
-	// SimulateFilterOrder lists the filters rerun when preemption removes or restores victims.
+	// SimulateFilterOrder lists the enabled filters to rerun after adding or removing a victim:
 	//
-	//  1. NodePorts, NodeVolumeLimits, VolumeRestrictions: victims may release ports or volumes.
-	//  2. InterPodAffinity, PodTopologySpread: changing pod placement can change the result.
-	//  3. DynamicResources: a node can remain a candidate after a claim check returns Unschedulable.
+	//  1. NodePorts, NodeVolumeLimits, VolumeRestrictions: port and volume usage can change.
+	//  2. InterPodAffinity, PodTopologySpread: the set of matching pods can change.
+	//  3. DynamicResources: candidate selection tolerates Unschedulable, so simulation
+	//     must check whether the incoming pod's claims actually fit.
 	//
-	// Candidate selection covers the stable node filters, VolumeZone and VolumeBinding.
-	// Victim removal leaves node properties, volume topology and binding state unchanged.
+	// Simulation skips the stable node filters, VolumeZone and VolumeBinding. The node
+	// already passed their applicable checks, and changing victims cannot change those results.
 	SimulateFilterOrder []string
 
 	StableFilterOrder []string
