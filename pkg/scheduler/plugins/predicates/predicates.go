@@ -54,6 +54,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates/hintprovider"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/drafit"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/nodescore"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/resourcefit"
@@ -144,6 +145,9 @@ type PredicatesPlugin struct {
 	ScoreOrder        []string
 	PredicateCache    *predicateCache
 	Handle            fwk.Handle
+
+	// draHolds are the devices promised to tasks pipelined in this session.
+	draHolds draHolds
 }
 
 // New return predicate plugin
@@ -251,6 +255,7 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		},
 		DeallocateFunc: func(event *framework.Event) {
 			klog.V(4).Infoln("predicates, deallocate", event.Task.NodeName)
+			pp.draHolds.drop(event.Task.UID)
 			pod := pl.UpdateTask(event.Task, "")
 			nodeName := event.Task.NodeName
 			node, err := pp.Handle.SnapshotSharedLister().NodeInfos().Get(nodeName)
@@ -351,10 +356,12 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 	}
 
 	ssn.AddSimulateAddTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule, taskToAdd *api.TaskInfo, nodeInfo *api.NodeInfo) error {
+		drafit.Restore(cycleState, taskToAdd.Pod)
 		return pp.runPreFilterExtensions(ctx, cycleState, taskToSchedule, taskToAdd, nodeInfo, fwk.PreFilterExtensions.AddPod)
 	})
 
 	ssn.AddSimulateRemoveTaskFn(pp.Name(), func(ctx context.Context, cycleState fwk.CycleState, taskToSchedule, taskToRemove *api.TaskInfo, nodeInfo *api.NodeInfo) error {
+		drafit.Remove(cycleState, taskToRemove.Pod)
 		return pp.runPreFilterExtensions(ctx, cycleState, taskToSchedule, taskToRemove, nodeInfo, fwk.PreFilterExtensions.RemovePod)
 	})
 
@@ -369,6 +376,9 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 				continue
 			}
 			if status := plugin.Filter(ctx, cycleState, task.Pod, k8sNodeInfo); !status.IsSuccess() {
+				if name == dynamicresources.Name && pp.draFilterFailed(ctx, task, node, cycleState, nil) {
+					continue
+				}
 				return fmt.Errorf("running Filter on plugin %q for node %s: %w", name, node.Name, status.AsError())
 			}
 		}
@@ -438,6 +448,7 @@ func (pp *PredicatesPlugin) runPreFilterExtensions(
 // It is safe here to directly use the state to run plugins because we have already initialized the cycle state
 // for each pending pod when open session and will not meet nil state.
 func (pp *PredicatesPlugin) PrePredicate(task *api.TaskInfo, state *k8sframework.CycleState, nodeInfoList []fwk.NodeInfo) error {
+	drafit.Reset(state)
 	// Run all PreFilter plugins
 	for _, name := range pp.PreFilterOrder {
 		plugin, exists := pp.PreFilterPlugins[name]
@@ -776,6 +787,15 @@ func (pp *PredicatesPlugin) Predicate(task *api.TaskInfo, node *api.NodeInfo, st
 
 		status := plugin.Filter(context.TODO(), state, task.Pod, nodeInfo)
 		filterStatus := api.ConvertPredicateStatus(status)
+		if name == dynamicresources.Name {
+			if filterStatus.Code == api.Success {
+				drafit.Clear(state, node.Name)
+			} else if filterStatus.Code == api.UnschedulableAndUnresolvable &&
+				pp.draFilterFailed(context.TODO(), task, node, state, filterStatus) {
+				// The claims fit once devices being released on the node are free.
+				continue
+			}
+		}
 		if filterStatus.Code != api.Success {
 			if filterStatus.Plugin == "" {
 				filterStatus.Plugin = name
@@ -899,7 +919,16 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 		if !exists {
 			continue
 		}
+		// A pipelined task that waits for devices being released has nothing
+		// to reserve upstream yet: remember which devices it was promised.
+		waitsForDevices := name == dynamicresources.Name && event.Task.Status == api.Pipelined
+		if waitsForDevices && pp.draHoldForPipelined(event.Task, state) {
+			continue
+		}
 		status := plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+		if !status.IsSuccess() && waitsForDevices && pp.draHoldOnDemand(ssn, event.Task, state) {
+			continue
+		}
 		if !status.IsSuccess() {
 			klog.Errorf("Reserve plugin %s failed for pod %s/%s: %v", name, event.Task.Namespace, event.Task.Name, status.AsError())
 			event.Err = status.AsError()
