@@ -25,11 +25,13 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -42,6 +44,7 @@ import (
 	kcache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"volcano.sh/apis/pkg/apis/scheduling"
 	vcv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 	vcclient "volcano.sh/apis/pkg/client/clientset/versioned"
 	vcclientfake "volcano.sh/apis/pkg/client/clientset/versioned/fake"
@@ -1145,4 +1148,204 @@ func TestUpdateJobInfoPreservesNewerTaskPlacement(t *testing.T) {
 	session.AllocatedHyperNodeDirty = false
 	sc.updateJobInfo(session)
 	assert.False(t, cached.AllocatedHyperNodeDirty)
+}
+
+// The condition selected by a session is compared with the one observed through
+// the informer, so an unchanged diagnostic costs neither a status write nor an Event.
+func TestUpdateTaskSchedulingStatus(t *testing.T) {
+	const (
+		gangWaiting     = "Waiting for PodGroup ns/job to satisfy gang requirements."
+		affinityFailure = "No eligible node satisfies this Pod's node affinity."
+		nodeCounts      = "0/2 nodes are unavailable: 2 node(s) didn't match Pod's node affinity/selector."
+		nominatedNode   = "node-1"
+		truncated       = " ..."
+	)
+	detailsPrefix := fmt.Sprintf("%s Details: ", affinityFailure)
+	unscheduled := func(message string) *v1.PodCondition {
+		return &v1.PodCondition{Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable, Message: message}
+	}
+
+	tests := []struct {
+		name string
+		// observed is the PodScheduled condition already published on the Pod.
+		observed *v1.PodCondition
+		// selected is the condition chosen by this session. Nil keeps the observed one.
+		selected *v1.PodCondition
+		// details are the node counts that this session found behind the condition.
+		details       string
+		nominatedNode string
+		wantWrites    int
+		// wantEvent is the message of the FailedScheduling Event, or empty for none.
+		wantEvent string
+	}{
+		{
+			name:       "first report",
+			selected:   unscheduled(gangWaiting),
+			wantWrites: 1,
+			wantEvent:  gangWaiting,
+		},
+		{
+			name:     "unchanged condition",
+			observed: unscheduled(gangWaiting),
+			selected: unscheduled(gangWaiting),
+		},
+		{
+			name:       "changed message",
+			observed:   unscheduled(gangWaiting),
+			selected:   unscheduled(affinityFailure),
+			wantWrites: 1,
+			wantEvent:  affinityFailure,
+		},
+		{
+			name:       "details reach the Event",
+			observed:   unscheduled(gangWaiting),
+			selected:   unscheduled(affinityFailure),
+			details:    nodeCounts,
+			wantWrites: 1,
+			wantEvent:  detailsPrefix + nodeCounts,
+		},
+		{
+			name:     "changed details alone",
+			observed: unscheduled(affinityFailure),
+			selected: unscheduled(affinityFailure),
+			details:  nodeCounts,
+		},
+		{
+			name:       "long details are cut",
+			selected:   unscheduled(affinityFailure),
+			details:    strings.Repeat("n", 2*maxSchedulingEventLength),
+			wantWrites: 1,
+			wantEvent:  detailsPrefix + strings.Repeat("n", maxSchedulingEventLength-len(detailsPrefix)-len(truncated)) + truncated,
+		},
+		{
+			name:     "no new condition",
+			observed: unscheduled(gangWaiting),
+		},
+		{
+			name:          "nomination alone repeats the observed message",
+			observed:      unscheduled(gangWaiting),
+			nominatedNode: nominatedNode,
+			wantWrites:    1,
+			wantEvent:     gangWaiting,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := buildPod("ns", "p", "", v1.PodPending, api.BuildResourceList("1", "1G"), []metav1.OwnerReference{buildOwnerReference("job")}, nil)
+			if tt.observed != nil {
+				pod.Status.Conditions = []v1.PodCondition{*tt.observed}
+			}
+			recorder := record.NewFakeRecorder(1)
+			updater := &diagnosticStatusUpdater{}
+			sc := &SchedulerCache{StatusUpdater: updater, Recorder: recorder}
+
+			var diagnostic api.PendingTaskDiagnostic
+			if tt.details != "" {
+				fit := api.NewFitErrors()
+				fit.SetError(tt.details)
+				diagnostic = api.PendingTaskDiagnostic{Kind: api.PendingTaskFailure, Failure: fit}
+			}
+			err := sc.updateTaskSchedulingStatus(api.NewTaskInfo(pod), tt.selected, diagnostic, tt.nominatedNode)
+
+			assert.NoError(t, err)
+			assert.Equal(t, tt.wantWrites, updater.writes)
+			if tt.wantEvent == "" {
+				assert.Empty(t, recorder.Events)
+				return
+			}
+			require.Len(t, recorder.Events, 1)
+			assert.Equal(t, fmt.Sprintf("%s FailedScheduling %s", v1.EventTypeWarning, tt.wantEvent), <-recorder.Events)
+			assert.Equal(t, tt.nominatedNode, updater.pod.Status.NominatedNodeName)
+			if tt.selected != nil {
+				// The details stay out of the condition.
+				conditions := updater.pod.Status.Conditions
+				if assert.Len(t, conditions, 1) {
+					assert.Equal(t, tt.selected.Message, conditions[0].Message)
+				}
+			}
+		})
+	}
+}
+
+// PodGroup Events use the published condition only after a status write.
+func TestRecordJobStatusEvent(t *testing.T) {
+	const message = "1/1 tasks in gang unschedulable: insufficient HyperNode cpu capacity."
+
+	tests := []struct {
+		name          string
+		statusWritten bool
+		memberChanged bool
+		wantEvent     string
+	}{
+		{
+			name:          "status written",
+			statusWritten: true,
+			wantEvent:     message,
+		},
+		{
+			name: "status unchanged",
+		},
+		{
+			name:          "new member failure while the group status stays unchanged",
+			memberChanged: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := buildPod("ns", "p", "", v1.PodPending, api.BuildResourceList("1", "1G"), []metav1.OwnerReference{buildOwnerReference("job")}, nil)
+			task := api.NewTaskInfo(pod)
+			job := api.NewJobInfo(task.Job, task)
+			job.SetPodGroup(&api.PodGroup{PodGroup: scheduling.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "job"},
+				Spec:       scheduling.PodGroupSpec{MinMember: 1},
+				Status: scheduling.PodGroupStatus{
+					Phase:      scheduling.PodGroupInqueue,
+					Conditions: []scheduling.PodGroupCondition{{Type: scheduling.PodGroupUnschedulableType, Status: v1.ConditionTrue, Message: message}},
+				},
+			}})
+			job.GroupDiagnostic = &api.GroupSchedulingDiagnostic{Blockers: []api.SchedulingBlocker{
+				{Reason: api.BlockerInsufficientResources, ResourceName: v1.ResourceCPU, HyperNodeName: "h1"},
+			}}
+			if tt.memberChanged {
+				job.RecordPendingTaskFailure(task.UID, api.PodReasonSchedulerError, fmt.Errorf("allocation failed"))
+			}
+			recorder := record.NewFakeRecorder(2)
+			sc := &SchedulerCache{StatusUpdater: &diagnosticStatusUpdater{}, Recorder: recorder}
+
+			sc.RecordJobStatusEvent(job, tt.statusWritten)
+
+			if tt.memberChanged {
+				require.Len(t, recorder.Events, 1)
+				assert.Equal(t, "Warning FailedScheduling allocation failed", <-recorder.Events)
+				return
+			}
+			if tt.wantEvent == "" {
+				assert.Empty(t, recorder.Events)
+				return
+			}
+			require.Len(t, recorder.Events, 1)
+			assert.Equal(t, fmt.Sprintf("%s Unschedulable %s", v1.EventTypeWarning, tt.wantEvent), <-recorder.Events)
+		})
+	}
+}
+
+// diagnosticStatusUpdater counts Pod status writes and keeps the last written Pod.
+type diagnosticStatusUpdater struct {
+	util.FakeStatusUpdater
+	pod    *v1.Pod
+	writes int
+}
+
+func (u *diagnosticStatusUpdater) UpdatePodStatus(pod *v1.Pod) (*v1.Pod, error) {
+	u.writes++
+	u.pod = pod.DeepCopy()
+	return u.pod, nil
+}
+
+func TestSchedulingEventMessageTruncation(t *testing.T) {
+	prefix := strings.Repeat("x", maxSchedulingEventLength-5)
+	assert.Equal(t, prefix+" ...", schedulingEventMessage(prefix+"节点", ""))
+	assert.Equal(t, prefix+"12345", schedulingEventMessage(prefix+"12345", ""))
 }

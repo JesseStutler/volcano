@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/time/rate"
 	v1 "k8s.io/api/core/v1"
@@ -1200,18 +1201,49 @@ func (sc *SchedulerCache) EventRecorder() record.EventRecorder {
 	return sc.Recorder
 }
 
-// taskUnschedulable updates pod status of pending task
+// taskUnschedulable publishes an explicit scheduler error outside the session publisher.
 func (sc *SchedulerCache) taskUnschedulable(task *schedulingapi.TaskInfo, reason, message, nominatedNodeName string) error {
-	pod := task.Pod
+	return sc.updateTaskSchedulingStatus(task, &v1.PodCondition{
+		Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: reason, Message: message,
+	}, schedulingapi.PendingTaskDiagnostic{}, nominatedNodeName)
+}
 
-	condition := &v1.PodCondition{
-		Type:    v1.PodScheduled,
-		Status:  v1.ConditionFalse,
-		Reason:  reason, // Add more reasons in order to distinguish more specific scenario of pending tasks
-		Message: message,
+// maxSchedulingEventLength bounds the message of a scheduling Event.
+const maxSchedulingEventLength = 1024
+
+// schedulingEventMessage bounds the Event without cutting through a UTF-8 code point.
+func schedulingEventMessage(message, details string) string {
+	if details != "" {
+		message += " Details: " + details
+	}
+	if len(message) <= maxSchedulingEventLength {
+		return message
+	}
+	const suffix = " ..."
+	end := maxSchedulingEventLength - len(suffix)
+	for end > 0 && !utf8.RuneStart(message[end]) {
+		end--
+	}
+	return message[:end] + suffix
+}
+
+// updateTaskSchedulingStatus writes the prepared condition and nomination when either changed.
+// A nil condition keeps the observed one, so a nomination-only update repeats its message in the Event.
+func (sc *SchedulerCache) updateTaskSchedulingStatus(task *schedulingapi.TaskInfo, condition *v1.PodCondition, diagnostic schedulingapi.PendingTaskDiagnostic, nominatedNodeName string) error {
+	pod := task.Pod
+	message := ""
+	if condition != nil {
+		message = condition.Message
+	} else {
+		for _, current := range pod.Status.Conditions {
+			if current.Type == v1.PodScheduled {
+				message = current.Message
+				break
+			}
+		}
 	}
 
-	updateCond := podConditionHaveUpdate(&pod.Status, condition)
+	updateCond := condition != nil && podConditionHaveUpdate(&pod.Status, condition)
 
 	// only update pod's nominatedNodeName when nominatedNodeName is not empty
 	// consider this situation:
@@ -1237,7 +1269,11 @@ func (sc *SchedulerCache) taskUnschedulable(task *schedulingapi.TaskInfo, reason
 		// The reason field in 'Events' should be "FailedScheduling", there is not constants defined for this in
 		// k8s core, so using the same string here.
 		// The reason field in PodCondition can be "Unschedulable"
-		sc.Recorder.Eventf(pod, v1.EventTypeWarning, "FailedScheduling", "%s", message)
+		var details string
+		if updateCond && task.Status == schedulingapi.Pending {
+			details = diagnostic.EventDetails()
+		}
+		sc.Recorder.Eventf(pod, v1.EventTypeWarning, "FailedScheduling", "%s", schedulingEventMessage(message, details))
 		updatedPod, err := sc.StatusUpdater.UpdatePodStatus(pod)
 		if err != nil {
 			return err
@@ -1791,27 +1827,27 @@ func (sc *SchedulerCache) String() string {
 
 // RecordJobStatusEvent records related events according to job status.
 func (sc *SchedulerCache) RecordJobStatusEvent(job *schedulingapi.JobInfo, updatePG bool) {
-	pgUnschedulable := job.PodGroup != nil &&
+	pgUnschedulable := updatePG && job.PodGroup != nil && !job.IsReady() &&
 		(job.PodGroup.Status.Phase == scheduling.PodGroupUnknown ||
 			job.PodGroup.Status.Phase == scheduling.PodGroupPending ||
 			job.PodGroup.Status.Phase == scheduling.PodGroupInqueue)
 
-	fitErrStr := job.FitError()
-	// If pending or unschedulable, record unschedulable event.
+	// Use the same prepared condition for status and Event reporting.
 	if pgUnschedulable {
-		msg := fmt.Sprintf("%v/%v tasks in gang unschedulable: %v",
-			len(job.TaskStatusIndex[schedulingapi.Pending]),
-			len(job.Tasks),
-			fitErrStr)
-		// TODO: should we skip pod unschedulable event if pod group is unschedulable due to gates to avoid printing too many messages?
-		sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeWarning, string(scheduling.PodGroupUnschedulableType), msg)
-	} else if updatePG {
-		sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeNormal, string(scheduling.PodGroupScheduled), string(scheduling.PodGroupReady))
-	}
-
-	baseErrorMessage := fitErrStr
-	if baseErrorMessage == "" {
-		baseErrorMessage = schedulingapi.AllNodeUnavailableMsg
+		var message string
+		for i := len(job.PodGroup.Status.Conditions) - 1; i >= 0; i-- {
+			condition := job.PodGroup.Status.Conditions[i]
+			if condition.Type == scheduling.PodGroupUnschedulableType && condition.Status == v1.ConditionTrue {
+				message = condition.Message
+				break
+			}
+		}
+		if message == "" {
+			message = job.GroupSchedulingMessage()
+		}
+		sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeWarning, string(scheduling.PodGroupUnschedulableType), message)
+	} else if updatePG && job.IsReady() {
+		sc.recordPodGroupEvent(job.PodGroup, v1.EventTypeNormal, string(scheduling.PodGroupScheduled), schedulingapi.GroupReadyMessage)
 	}
 	// Update podCondition for tasks Allocated and Pending before job discarded
 	for _, status := range []schedulingapi.TaskStatus{schedulingapi.Allocated, schedulingapi.Pending, schedulingapi.Pipelined} {
@@ -1830,14 +1866,9 @@ func (sc *SchedulerCache) RecordJobStatusEvent(job *schedulingapi.JobInfo, updat
 				return
 			}
 
-			reason, msg, nominatedNodeName := job.TaskSchedulingReason(taskInfo.UID)
-			if len(msg) == 0 {
-				msg = baseErrorMessage
-			}
-
-			if err := sc.taskUnschedulable(taskInfo, reason, msg, nominatedNodeName); err != nil {
-				klog.ErrorS(err, "Failed to update unschedulable task status", "task", klog.KRef(taskInfo.Namespace, taskInfo.Name),
-					"reason", reason, "message", msg)
+			condition := job.TaskSchedulingCondition(taskInfo)
+			if err := sc.updateTaskSchedulingStatus(taskInfo, condition, job.PendingTaskDiagnostics[taskInfo.UID], taskInfo.NominatedNodeName()); err != nil {
+				klog.ErrorS(err, "Failed to update task scheduling status", "task", klog.KRef(taskInfo.Namespace, taskInfo.Name))
 			}
 		})
 	}
