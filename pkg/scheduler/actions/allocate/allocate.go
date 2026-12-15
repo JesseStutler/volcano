@@ -34,7 +34,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
-	"volcano.sh/volcano/pkg/scheduler/plugins/util/drafit"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util/drawait"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/resourcefit"
 	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	"volcano.sh/volcano/pkg/scheduler/util"
@@ -1186,7 +1186,7 @@ func (alloc *Action) prioritizeNodes(ssn *framework.Session, task *api.TaskInfo,
 	var idleCandidateNodesInOtherShards []*api.NodeInfo
 	var futureIdleCandidateNodesInOtherShards []*api.NodeInfo
 	for _, n := range predicateNodes {
-		if task.InitResreq.LessEqual(n.Idle, api.Zero) && !drafit.WaitsForRelease(ssn.GetCycleState(task.UID), n.Name) {
+		if task.InitResreq.LessEqual(n.Idle, api.Zero) && !drawait.MustWait(ssn.GetCycleState(task.UID), n.Name) {
 			if shardingMode == commonutil.SoftShardingMode && !ssn.NodesInShard.Has(n.Name) {
 				idleCandidateNodesInOtherShards = append(idleCandidateNodesInOtherShards, n)
 			} else {
@@ -1246,7 +1246,7 @@ func (alloc *Action) prioritizeNodes(ssn *framework.Session, task *api.TaskInfo,
 
 func (alloc *Action) allocateResourcesForTask(stmt *framework.Statement, task *api.TaskInfo, node *api.NodeInfo, job *api.JobInfo) (err error) {
 	// Allocate idle resource to the task, unless it has to wait for DRA devices being released on the node.
-	if task.InitResreq.LessEqual(node.Idle, api.Zero) && !drafit.WaitsForRelease(alloc.session.GetCycleState(task.UID), node.Name) {
+	if task.InitResreq.LessEqual(node.Idle, api.Zero) && !drawait.MustWait(alloc.session.GetCycleState(task.UID), node.Name) {
 		klog.V(3).Infof("Binding Task <%v/%v> to node <%v>", task.Namespace, task.Name, node.Name)
 		if err = stmt.Allocate(task, node); err != nil {
 			klog.Errorf("Failed to bind Task %v on %v in Session %v, err: %v",
