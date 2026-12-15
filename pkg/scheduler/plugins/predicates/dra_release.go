@@ -74,9 +74,9 @@ import (
 //     the allocate action.
 //   - the holds (draHolds), in the plugin and therefore for one session: the
 //     devices promised to a pipelined task. Added when the task is pipelined
-//     (draReservePipelined, from the allocate event handler) and dropped when
-//     that is undone (deallocate event handler). Statement calls the two
-//     handlers in pairs, so a rollback needs no further code.
+//     (runReservePlugins, from the allocate event handler) and dropped when
+//     that is undone (runUnReservePlugins, from the deallocate event handler).
+//     Statement calls the two handlers in pairs, so a rollback needs no code.
 //   - the simulation (draSimulation), in the cloned CycleState of a preemption
 //     dry run: the pods which the dry run removed from its copy of the node.
 //
@@ -210,8 +210,8 @@ func (pp *PredicatesPlugin) draPreemptionMightHelp(task *api.TaskInfo, node *api
 	if claims, usable := draClaimsWithoutDevices(mgr, task.Pod, node.Node); !usable || len(claims) == 0 {
 		return false
 	}
-	for uid, other := range node.Tasks {
-		if uid != task.UID && other.Pod != nil && len(other.Pod.Spec.ResourceClaims) > 0 {
+	for _, other := range node.Tasks {
+		if other.UID != task.UID && other.Pod != nil && len(other.Pod.Spec.ResourceClaims) > 0 {
 			return true
 		}
 	}

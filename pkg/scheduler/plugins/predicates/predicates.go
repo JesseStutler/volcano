@@ -255,7 +255,6 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 		},
 		DeallocateFunc: func(event *framework.Event) {
 			klog.V(4).Infoln("predicates, deallocate", event.Task.NodeName)
-			pp.draHolds.drop(event.Task.UID)
 			pod := pl.UpdateTask(event.Task, "")
 			nodeName := event.Task.NodeName
 			node, err := pp.Handle.SnapshotSharedLister().NodeInfos().Get(nodeName)
@@ -917,6 +916,7 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 		}
 		var status *fwk.Status
 		if name == dynamicresources.Name && event.Task.Status == api.Pipelined {
+			// A task which waits for devices gets a hold on them instead.
 			status = pp.draReservePipelined(ssn, event.Task, state, plugin)
 		} else {
 			status = plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
@@ -932,6 +932,8 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 func (pp *PredicatesPlugin) runUnReservePlugins(ssn *framework.Session, event *framework.Event) {
 	state := ssn.GetCycleState(event.Task.UID)
 	pp.runUnreservePluginsWithState(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
+	// Undo draReservePipelined: the task no longer waits for devices.
+	pp.draHolds.drop(event.Task.UID)
 }
 
 func (pp *PredicatesPlugin) runUnreservePluginsWithState(ctx context.Context, state *k8sframework.CycleState, pod *v1.Pod, nodeName string) {
