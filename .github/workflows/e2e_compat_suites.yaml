@@ -1,0 +1,138 @@
+name: E2E Compatibility Suites
+
+on:
+  workflow_call:
+    inputs:
+      k8s_version:
+        description: Kubernetes minor version pinned in hack/e2e-k8s-versions.json, e.g. v1.35.
+        required: true
+        type: string
+
+permissions: read-all
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The suites of e2e.yaml that also run on older Kubernetes versions.
+        # Not listed on purpose, they only run on the latest version in e2e.yaml:
+        #   - DRA: its APIs and feature gates change too fast between Kubernetes releases.
+        #   - Spark: runs on minikube and does not use the kind setup shared by the other suites.
+        include:
+          - id: scheduling_basic
+            name: E2E about Basic Scheduling
+            target: e2e-test-schedulingbase
+            timeout: 50
+          - id: scheduling_actions
+            name: E2E about Scheduling Actions
+            target: e2e-test-schedulingaction
+            timeout: 50
+          - id: parallel_jobs
+            name: E2E about Parallel Jobs
+            target: e2e-test-jobp
+            timeout: 40
+          - id: sequence
+            name: E2E about Sequence
+            target: e2e-test-jobseq
+            timeout: 50
+          - id: admission_policy
+            name: E2E about Admission Policy
+            target: e2e-test-admission-policy
+            timeout: 50
+          - id: admission_webhook
+            name: E2E about Admission Webhook
+            target: e2e-test-admission-webhook
+            timeout: 50
+          - id: cronjob
+            name: E2E about CRONJOB
+            target: e2e-test-cronjob
+            timeout: 70
+          - id: vcctl
+            name: E2E about Volcano CLI
+            target: e2e-test-vcctl
+            timeout: 50
+          - id: csi
+            name: E2E about CSI
+            target: e2e-test-csi
+            timeout: 40
+          - id: gangevict
+            name: E2E about Gang Eviction
+            target: e2e-test-gangevict
+            timeout: 40
+          - id: namespacequeue
+            name: NamespaceQueue E2E
+            target: e2e-test-namespacequeue
+            timeout: 50
+          - id: scheduling_gates
+            name: E2E about Scheduling Gates
+            target: e2e-test-schedulinggates
+            timeout: 40
+          - id: unschedulable_job_cache
+            name: E2E about Unschedulable Job Cache
+            target: e2e-test-unschedulablejobcache
+            timeout: 40
+          - id: hypernode_controller_manager
+            name: E2E about Hypernode (controller-manager)
+            target: e2e-test-hypernode
+            args: HYPERNODE_CONTROLLER_MODE=controller-manager HYPERNODE_E2E_PROFILE=full
+            timeout: 40
+          - id: hypernode_standalone
+            name: E2E about Hypernode (standalone)
+            target: e2e-test-hypernode
+            args: HYPERNODE_CONTROLLER_MODE=standalone HYPERNODE_E2E_PROFILE=full
+            timeout: 40
+          - id: hypernode_ownership_transition
+            name: E2E about Hypernode (ownership-transition)
+            target: e2e-test-hypernode
+            args: HYPERNODE_CONTROLLER_MODE=controller-manager HYPERNODE_E2E_PROFILE=ownership-transition
+            timeout: 40
+          - id: agent_scheduler_none
+            name: E2E Agent Scheduler None
+            target: e2e-test-agentscheduler
+            args: SHARDING_MODE=none
+            timeout: 50
+          - id: agent_scheduler_soft
+            name: E2E Agent Scheduler Soft
+            target: e2e-test-agentscheduler
+            args: SHARDING_MODE=soft
+            timeout: 50
+          - id: agent_scheduler_hard
+            name: E2E Agent Scheduler Hard
+            target: e2e-test-agentscheduler
+            args: SHARDING_MODE=hard
+            timeout: 50
+          - id: sharding_controller
+            name: E2E Sharding Controller
+            target: e2e-test-shardingcontroller
+            timeout: 50
+          - id: scheduler_sharding_none
+            name: E2E Scheduler Sharding None
+            target: e2e-test-schedulersharding
+            args: SHARDING_MODE=none
+            timeout: 50
+          - id: scheduler_sharding_soft
+            name: E2E Scheduler Sharding Soft
+            target: e2e-test-schedulersharding
+            args: SHARDING_MODE=soft
+            timeout: 50
+          - id: scheduler_sharding_hard
+            name: E2E Scheduler Sharding Hard
+            target: e2e-test-schedulersharding
+            args: SHARDING_MODE=hard
+            timeout: 50
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run E2E Suite
+        uses: ./.github/actions/e2e-run
+        with:
+          k8s_version: ${{ inputs.k8s_version }}
+          make_target: ${{ matrix.target }}
+          make_args: ${{ matrix.args }}
+          log_directory: e2e-logs
+          artifact_name: volcano_e2e_${{ matrix.id }}_${{ inputs.k8s_version }}_logs

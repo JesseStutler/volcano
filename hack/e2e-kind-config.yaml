@@ -1,4 +1,6 @@
-# this config file contains all config fields with comments
+# kind cluster config shared by all Volcano E2E suites and all Kubernetes versions.
+# Node images are not set here: hack/run-e2e-kind.sh passes the image pinned in
+# hack/e2e-k8s-versions.json for the selected K8S_VERSION via `kind create cluster --image`.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 featureGates:
@@ -13,27 +15,21 @@ containerdConfigPatches:
 nodes:
   # the control plane node config
   - role: control-plane
-    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
     kubeadmConfigPatches:
       - |
         apiVersion: kubelet.config.k8s.io/v1beta1
         kind: KubeletConfiguration
         containerLogMaxSize: "50Mi"
+      # Keep this patch without apiVersion and with map-style extraArgs: kind then
+      # applies it to both kubeadm v1beta3 (Kubernetes < 1.36) and v1beta4 (>= 1.36).
       - |
         kind: ClusterConfiguration
-        apiVersion: kubeadm.k8s.io/v1beta4
         apiServer:
           extraArgs:
-            - name: runtime-config
-              value: "admissionregistration.k8s.io/v1beta1"
-            - name: enable-admission-plugins
-              value: "MutatingAdmissionPolicy"
+            runtime-config: "admissionregistration.k8s.io/v1beta1"
+            enable-admission-plugins: "MutatingAdmissionPolicy"
   # the four workers
   - role: worker
-    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
   - role: worker
-    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
   - role: worker
-    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
   - role: worker
-    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
