@@ -126,10 +126,16 @@ K8S_VERSION=v1.35 make e2e-test-schedulingbase
 ```
 
 In CI, `.github/workflows/e2e.yaml` runs every suite on the latest Kubernetes version for each
-pull request. `.github/workflows/e2e-compat.yaml` runs the same suites, except DRA and Spark, on
-the three previous minor versions: on every push to `master`, every night, and on pull requests
-that change dependencies or the e2e cluster setup. Maintainers can add the `run-compat-e2e` label
-to run it on any other pull request.
+pull request. `.github/workflows/e2e_older_k8s.yaml` runs them on the three previous minor
+versions: on every push to `master`, every night, and on pull requests that change dependencies
+or the e2e cluster setup. Maintainers can add the `run-e2e-older-k8s` label to run it on any
+other pull request.
+
+A few suites only run on the latest version:
+
+- DRA and Admission Policy, because they depend on Kubernetes APIs that still change between
+  releases (`resource.k8s.io` and `MutatingAdmissionPolicy`).
+- Spark, because it runs on minikube.
 
 If you want to run e2e tests in an existing cluster with Volcano deployed, run the following:
 

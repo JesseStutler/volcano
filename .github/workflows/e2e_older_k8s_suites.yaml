@@ -1,4 +1,4 @@
-name: E2E Compatibility Suites
+name: E2E Suites on Older Kubernetes
 
 on:
   workflow_call:
@@ -18,10 +18,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The suites of e2e.yaml that also run on older Kubernetes versions.
-        # Not listed on purpose, they only run on the latest version in e2e.yaml:
-        #   - DRA: its APIs and feature gates change too fast between Kubernetes releases.
-        #   - Spark: runs on minikube and does not use the kind setup shared by the other suites.
+        # The suites that also run on older Kubernetes versions.
+        #
+        # Kept on the latest version only (see e2e.yaml), do not add them here:
+        #   - Suites that depend on Kubernetes APIs which still change between releases:
+        #       * DRA (resource.k8s.io)
+        #       * Admission Policy (MutatingAdmissionPolicy)
+        #   - Spark, which runs on minikube and does not use the kind setup shared by the other suites.
         include:
           - id: scheduling_basic
             name: E2E about Basic Scheduling
@@ -38,10 +41,6 @@ jobs:
           - id: sequence
             name: E2E about Sequence
             target: e2e-test-jobseq
-            timeout: 50
-          - id: admission_policy
-            name: E2E about Admission Policy
-            target: e2e-test-admission-policy
             timeout: 50
           - id: admission_webhook
             name: E2E about Admission Webhook

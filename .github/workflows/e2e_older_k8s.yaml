@@ -1,4 +1,4 @@
-name: E2E Compatibility Tests
+name: E2E Tests on Older Kubernetes
 
 # Runs the E2E suites against the older Kubernetes versions that Volcano supports.
 # The latest Kubernetes version is covered by e2e.yaml on every pull request.
@@ -6,7 +6,7 @@ name: E2E Compatibility Tests
 # The suites run:
 #   - on every push to master and every night (in volcano-sh/volcano only);
 #   - on pull requests that change dependencies or the E2E cluster setup (see the gate job);
-#   - on pull requests labeled "run-compat-e2e";
+#   - on pull requests labeled "run-e2e-older-k8s";
 #   - on manual dispatch.
 
 on:
@@ -27,7 +27,7 @@ concurrency:
   # Adding an unrelated label gets its own group, so it never cancels a running pull request run.
   group: >-
     ${{ github.workflow }}-${{
-      github.event.action == 'labeled' && github.event.label.name != 'run-compat-e2e' && github.run_id ||
+      github.event.action == 'labeled' && github.event.label.name != 'run-e2e-older-k8s' && github.run_id ||
       github.event.pull_request.number || github.run_id
     }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -36,14 +36,14 @@ permissions: read-all
 
 jobs:
   gate:
-    name: Check if compatibility E2E is needed
+    name: Decide whether to run
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # Forks only run for pull requests and manual dispatches, not on every sync of master.
-    # A "labeled" event only counts when the label is run-compat-e2e.
+    # A "labeled" event only counts when the label is run-e2e-older-k8s.
     if: >-
       (github.repository == 'volcano-sh/volcano' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'run-compat-e2e')
+      (github.event.action != 'labeled' || github.event.label.name == 'run-e2e-older-k8s')
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
@@ -52,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-compat-e2e') }}
+          PR_HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-e2e-older-k8s') }}
         run: |
           run=true
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" && "${PR_HAS_LABEL}" != "true" ]]; then
@@ -61,11 +61,10 @@ jobs:
             if ! grep -qE \
               -e '^(staging/.+/)?go\.(mod|sum)$' \
               -e '^hack/(e2e-k8s-versions\.json|e2e-kind-config\.yaml|run-e2e-kind\.sh|lib/(install|k8s-versions)\.sh)$' \
-              -e '^installer/helm/chart/volcano/policy/' \
-              -e '^\.github/(actions/e2e-run/|workflows/(e2e-compat|e2e_compat_suites)\.yaml$)' \
+              -e '^\.github/(actions/e2e-run/|workflows/e2e_older_k8s(_suites)?\.yaml$)' \
               <<< "${files}"; then
               run=false
-              echo "::notice::Skipped: this pull request changes neither dependencies nor the E2E cluster setup. Add the run-compat-e2e label to run the suites anyway."
+              echo "::notice::Skipped: this pull request changes neither dependencies nor the E2E cluster setup. Add the run-e2e-older-k8s label to run the suites anyway."
             fi
           fi
           echo "run=${run}" >> "${GITHUB_OUTPUT}"
@@ -81,20 +80,20 @@ jobs:
   k8s-v1-36:
     name: Kubernetes v1.36
     needs: build-images
-    uses: ./.github/workflows/e2e_compat_suites.yaml
+    uses: ./.github/workflows/e2e_older_k8s_suites.yaml
     with:
       k8s_version: v1.36
 
   k8s-v1-35:
     name: Kubernetes v1.35
     needs: build-images
-    uses: ./.github/workflows/e2e_compat_suites.yaml
+    uses: ./.github/workflows/e2e_older_k8s_suites.yaml
     with:
       k8s_version: v1.35
 
   k8s-v1-34:
     name: Kubernetes v1.34
     needs: build-images
-    uses: ./.github/workflows/e2e_compat_suites.yaml
+    uses: ./.github/workflows/e2e_older_k8s_suites.yaml
     with:
       k8s_version: v1.34

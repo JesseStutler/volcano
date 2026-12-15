@@ -108,7 +108,7 @@ After merging the upgrade PR to master, the `sync-apis` workflow will automatica
     - Update the versions used by the e2e tests, which are all pinned in `hack/e2e-k8s-versions.json`:
       bump `kind_version`, add the new Kubernetes minor version (its `kubectl` version and the
       node image digest from the kind release notes) and point `latest` to it
-    - Move the `Kubernetes vX.Y` jobs in `.github/workflows/e2e-compat.yaml` to the three minor
+    - Move the `Kubernetes vX.Y` jobs in `.github/workflows/e2e_older_k8s.yaml` to the three minor
       versions before the new one, and remove the version that is no longer tested from
       `hack/e2e-k8s-versions.json`
     - Update other code generation tools
