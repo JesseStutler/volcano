@@ -34,7 +34,7 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/conf"
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
-	"volcano.sh/volcano/pkg/scheduler/plugins/util/drawait"
+	pluginutil "volcano.sh/volcano/pkg/scheduler/plugins/util"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/resourcefit"
 	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	"volcano.sh/volcano/pkg/scheduler/util"
@@ -1185,8 +1185,17 @@ func (alloc *Action) prioritizeNodes(ssn *framework.Session, task *api.TaskInfo,
 	var futureIdleCandidateNodes []*api.NodeInfo
 	var idleCandidateNodesInOtherShards []*api.NodeInfo
 	var futureIdleCandidateNodesInOtherShards []*api.NodeInfo
+	// For CPU and memory, n.Idle tells whether the task fits on the node now.
+	// For DRA devices only the DynamicResources filter in the predicates
+	// plugin knows that, so the plugin marks the nodes on which the devices
+	// of the task are still held by pods being released as DRAFutureIdle.
+	// Such a node belongs to the second gradient even if its CPU and memory
+	// are idle: the task can only be pipelined there. Binding it would call
+	// Reserve of the DynamicResources plugin, which fails because no device
+	// is free yet.
+	cycleState := ssn.GetCycleState(task.UID)
 	for _, n := range predicateNodes {
-		if task.InitResreq.LessEqual(n.Idle, api.Zero) && !drawait.MustWait(ssn.GetCycleState(task.UID), n.Name) {
+		if task.InitResreq.LessEqual(n.Idle, api.Zero) && !pluginutil.IsDRAFutureIdle(cycleState, n.Name) {
 			if shardingMode == commonutil.SoftShardingMode && !ssn.NodesInShard.Has(n.Name) {
 				idleCandidateNodesInOtherShards = append(idleCandidateNodesInOtherShards, n)
 			} else {
@@ -1245,8 +1254,11 @@ func (alloc *Action) prioritizeNodes(ssn *framework.Session, task *api.TaskInfo,
 }
 
 func (alloc *Action) allocateResourcesForTask(stmt *framework.Statement, task *api.TaskInfo, node *api.NodeInfo, job *api.JobInfo) (err error) {
-	// Allocate idle resource to the task, unless it has to wait for DRA devices being released on the node.
-	if task.InitResreq.LessEqual(node.Idle, api.Zero) && !drawait.MustWait(alloc.session.GetCycleState(task.UID), node.Name) {
+	// Allocate idle resource to the task. That includes its DRA devices: on a
+	// node which the predicates plugin marked DRAFutureIdle they are still
+	// held by pods being released, see prioritizeNodes. The task is pipelined
+	// there, like for CPU and memory which are being released.
+	if task.InitResreq.LessEqual(node.Idle, api.Zero) && !pluginutil.IsDRAFutureIdle(alloc.session.GetCycleState(task.UID), node.Name) {
 		klog.V(3).Infof("Binding Task <%v/%v> to node <%v>", task.Namespace, task.Name, node.Name)
 		if err = stmt.Allocate(task, node); err != nil {
 			klog.Errorf("Failed to bind Task %v on %v in Session %v, err: %v",

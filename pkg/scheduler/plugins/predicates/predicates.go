@@ -25,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -54,7 +55,6 @@ import (
 	"volcano.sh/volcano/pkg/scheduler/framework"
 	"volcano.sh/volcano/pkg/scheduler/plugins/predicates/hintprovider"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util"
-	"volcano.sh/volcano/pkg/scheduler/plugins/util/drawait"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/k8s"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/nodescore"
 	"volcano.sh/volcano/pkg/scheduler/plugins/util/resourcefit"
@@ -146,8 +146,11 @@ type PredicatesPlugin struct {
 	PredicateCache    *predicateCache
 	Handle            fwk.Handle
 
-	// draHolds are the devices promised to tasks pipelined in this session.
-	draHolds draHolds
+	// draPipelined are the DRA devices promised to the tasks pipelined in
+	// this session, and draVersion tells whether the devices picked for a
+	// task by the filter are still right. See dra_future_idle.go.
+	draPipelined draPipelinedDevices
+	draVersion   atomic.Int64
 }
 
 // New return predicate plugin
@@ -252,8 +255,10 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 	ssn.AddEventHandler(&framework.EventHandler{
 		AllocateFunc: func(event *framework.Event) {
 			pp.onAllocate(ssn, event)
+			pp.draStateChanged()
 		},
 		DeallocateFunc: func(event *framework.Event) {
+			pp.draStateChanged()
 			klog.V(4).Infoln("predicates, deallocate", event.Task.NodeName)
 			pod := pl.UpdateTask(event.Task, "")
 			nodeName := event.Task.NodeName
@@ -376,7 +381,7 @@ func (pp *PredicatesPlugin) OnSessionOpen(ssn *framework.Session) {
 			}
 			if status := plugin.Filter(ctx, cycleState, task.Pod, k8sNodeInfo); !status.IsSuccess() {
 				if name == dynamicresources.Name &&
-					pp.draAfterFilter(ctx, task, node, cycleState, api.ConvertPredicateStatus(status)).Code == api.Success {
+					pp.draRecheckFilterResult(ctx, task, node, cycleState, api.ConvertPredicateStatus(status)).Code == api.Success {
 					continue
 				}
 				return fmt.Errorf("running Filter on plugin %q for node %s: %w", name, node.Name, status.AsError())
@@ -448,7 +453,9 @@ func (pp *PredicatesPlugin) runPreFilterExtensions(
 // It is safe here to directly use the state to run plugins because we have already initialized the cycle state
 // for each pending pod when open session and will not meet nil state.
 func (pp *PredicatesPlugin) PrePredicate(task *api.TaskInfo, state *k8sframework.CycleState, nodeInfoList []fwk.NodeInfo) error {
-	drawait.Reset(state)
+	// The nodes are filtered for the task again: forget which of them were
+	// marked DRAFutureIdle for it before.
+	util.ResetDRAFutureIdle(state)
 	// Run all PreFilter plugins
 	for _, name := range pp.PreFilterOrder {
 		plugin, exists := pp.PreFilterPlugins[name]
@@ -788,8 +795,10 @@ func (pp *PredicatesPlugin) Predicate(task *api.TaskInfo, node *api.NodeInfo, st
 		status := plugin.Filter(context.TODO(), state, task.Pod, nodeInfo)
 		filterStatus := api.ConvertPredicateStatus(status)
 		if name == dynamicresources.Name {
-			// The claims may fit once devices being released on the node are free.
-			filterStatus = pp.draAfterFilter(context.TODO(), task, node, state, filterStatus)
+			// The upstream filter only tells whether the claims can be
+			// allocated now. They may fit once the devices being released
+			// on the node are free: the task can be pipelined then.
+			filterStatus = pp.draRecheckFilterResult(context.TODO(), task, node, state, filterStatus)
 		}
 		if filterStatus.Code != api.Success {
 			if filterStatus.Plugin == "" {
@@ -916,7 +925,8 @@ func (pp *PredicatesPlugin) runReservePlugins(ssn *framework.Session, event *fra
 		}
 		var status *fwk.Status
 		if name == dynamicresources.Name && event.Task.Status == api.Pipelined {
-			// A task which waits for devices gets a hold on them instead.
+			// A task which waits for devices being released has nothing to
+			// reserve upstream yet. The devices are recorded as pipelined.
 			status = pp.draReservePipelined(ssn, event.Task, state, plugin)
 		} else {
 			status = plugin.Reserve(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
@@ -933,7 +943,7 @@ func (pp *PredicatesPlugin) runUnReservePlugins(ssn *framework.Session, event *f
 	state := ssn.GetCycleState(event.Task.UID)
 	pp.runUnreservePluginsWithState(context.TODO(), state, event.Task.Pod, event.Task.Pod.Spec.NodeName)
 	// Undo draReservePipelined: the task no longer waits for devices.
-	pp.draHolds.drop(event.Task.UID)
+	pp.draPipelined.drop(event.Task.UID)
 }
 
 func (pp *PredicatesPlugin) runUnreservePluginsWithState(ctx context.Context, state *k8sframework.CycleState, pod *v1.Pod, nodeName string) {

@@ -37,76 +37,96 @@ import (
 
 	"volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/framework"
-	"volcano.sh/volcano/pkg/scheduler/plugins/util/drawait"
+	"volcano.sh/volcano/pkg/scheduler/plugins/util"
 )
 
-// Waiting for DRA devices which are being released.
+// FutureIdle for DRA devices.
 //
-// In Kubernetes 1.37 DynamicResources.Filter answers one question: can the
-// claims of the pod be allocated on the node now? Pipelining, preempt and
-// reclaim need a second one, which this file answers:
+// For CPU and memory every node has Idle, Releasing and Pipelined, and
 //
-//	Can they be allocated once the pods leaving the node are gone?
+//	FutureIdle = Idle + Releasing - Pipelined
 //
-// It asks the upstream allocator again, with a different set of taken devices
-// (draFitsAfterRelease):
+// A task which fits into Idle is bound. A task which only fits into
+// FutureIdle is pipelined: it waits on the node for the pods which are being
+// released. Preempt and reclaim evict pods until the task fits into
+// FutureIdle.
 //
-//	  devices allocated now      read from the shared DRA manager
-//	- devices of leaving pods    pods in Releasing status on the node, and
-//	                             pods removed from it by a preemption dry run
-//	+ devices on hold            promised to tasks pipelined in this session
+// A node has no such numbers for DRA devices, and in Kubernetes 1.37
+// DynamicResources.Filter only answers the Idle question: can the claims of
+// the pod be allocated on the node now? This file answers the FutureIdle
+// question. It asks the upstream allocator again, with a different set of
+// taken devices (draFitsAfterRelease):
 //
-// The answer refines the result of the upstream filter (draAfterFilter):
+//	  devices allocated now        read from the shared DRA manager
+//	- devices being released       like Releasing: of the pods in Releasing
+//	                               status on the node, and of the pods which
+//	                               a preemption dry run removed from it
+//	+ devices of pipelined tasks   like Pipelined: promised to the other
+//	                               tasks pipelined in this session
 //
-//	upstream filter   after the release           the node
+// The answer refines the result of the upstream filter
+// (draRecheckFilterResult):
+//
+//	upstream filter   asked again                 the node
 //	---------------   -------------------------   ----------------------------
 //	passes            (not asked)                 passes, the task is bound
-//	no devices now    the claims fit              passes, the task has to wait
-//	                                              and is pipelined
+//	no devices now    the claims fit              passes and is marked
+//	                                              DRAFutureIdle, the task is
+//	                                              pipelined
 //	no devices now    the claims do not fit,      is Unschedulable: preempt and
 //	                  other pods use claims       reclaim may evict pods there
 //	no devices now    the claims do not fit       stays unresolvable
 //
-// Nothing is cached on NodeInfo. There are three small pieces of state:
+// Nothing is cached on NodeInfo. The state is:
 //
-//   - the wait mark (package drawait), in the task's CycleState: on this node
-//     the task must be pipelined, not bound. Set by draAfterFilter and read by
-//     the allocate action.
-//   - the holds (draHolds), in the plugin and therefore for one session: the
-//     devices promised to a pipelined task. Added when the task is pipelined
-//     (runReservePlugins, from the allocate event handler) and dropped when
-//     that is undone (runUnReservePlugins, from the deallocate event handler).
-//     Statement calls the two handlers in pairs, so a rollback needs no code.
-//   - the simulation (draSimulation), in the cloned CycleState of a preemption
-//     dry run: the pods which the dry run removed from its copy of the node.
+//   - the DRAFutureIdle mark (package plugins/util), in the task's
+//     CycleState: the nodes which draRecheckFilterResult marked, each with
+//     the devices which the allocator picked for the task. The allocate
+//     action reads it to pipeline the task instead of binding it, and
+//     draReservePipelined to reuse the devices.
+//   - the pipelined devices (draPipelinedDevices), in the plugin and
+//     therefore for one session: the devices promised to a pipelined task.
+//     Added when the task is pipelined (runReservePlugins, from the allocate
+//     event handler) and dropped when that is undone (runUnReservePlugins,
+//     from the deallocate event handler). Statement calls the two handlers in
+//     pairs, so a rollback needs no code.
+//   - the simulation (draSimulation), in the cloned CycleState of a
+//     preemption dry run: the pods which the dry run removed from its copy of
+//     the node.
+//   - the state version (draVersion), in the plugin: a counter of the
+//     allocate and deallocate events, which tells whether the devices in a
+//     mark are still right when the task is pipelined (draStateChanged).
 //
 // Kubernetes 1.38 implements this in DynamicResources itself (KEP-5690,
 // feature gate DRAPreemption), and this file can go away:
 //
-//	draAfterFilter, draFitsAfterRelease   Filter, PreFilterExtensions
-//	draSimulation                         preemptionSimulationState
-//	draHolds, draReservePipelined         preemptionTracker, NominationExtensions
+//	draRecheckFilterResult, draFitsAfterRelease   Filter, PreFilterExtensions
+//	draSimulation                                 preemptionSimulationState
+//	draPipelinedDevices, draReservePipelined      preemptionTracker,
+//	                                              NominationExtensions
 //
 // Not covered:
 //   - devices which are not local to the node (allNodes or a node selector):
 //     their claim is treated as released on this node without checking that;
-//   - shared devices and consumable capacity: only exclusively allocated
-//     devices are freed and held;
+//   - a claim shared by several pods when only some of them leave, see
+//     draDevicesBeingReleased;
+//   - shared devices and consumable capacity, see draExclusiveDevices;
 //   - a victim pod which is gone while its claim is not deallocated yet:
 //     nothing on the node is in Releasing status any more;
-//   - holds do not outlive the session, and do not protect a device which is
-//     free now from other tasks;
+//   - the pipelined devices do not outlive the session, and do not protect a
+//     device which is free now from other tasks;
 //   - extended resources backed by DRA.
 
-// draAfterFilter refines the status which DynamicResources.Filter returned
-// for node, as the table above shows.
-func (pp *PredicatesPlugin) draAfterFilter(ctx context.Context, task *api.TaskInfo, node *api.NodeInfo, cs fwk.CycleState, status *api.Status) *api.Status {
-	drawait.Set(cs, node.Name, false)
+// draRecheckFilterResult refines the status which DynamicResources.Filter
+// returned for node, as the table above shows.
+func (pp *PredicatesPlugin) draRecheckFilterResult(ctx context.Context, task *api.TaskInfo, node *api.NodeInfo, cs fwk.CycleState, status *api.Status) *api.Status {
+	// The node may be marked from an earlier run of the filter for the task.
+	util.UnmarkDRAFutureIdle(cs, node.Name)
 	if status.Code != api.UnschedulableAndUnresolvable {
 		return status
 	}
-	if _, fits := pp.draFitsAfterRelease(ctx, task, node, cs); fits {
-		drawait.Set(cs, node.Name, true)
+	if devices, fits := pp.draFitsAfterRelease(ctx, task, node, cs); fits {
+		util.MarkDRAFutureIdle(cs, node.Name, util.DRAFutureIdleDevices{Devices: devices, Version: pp.draVersion.Load()})
 		return &api.Status{Code: api.Success}
 	}
 	if pp.draPreemptionMightHelp(task, node) {
@@ -119,46 +139,61 @@ func (pp *PredicatesPlugin) draAfterFilter(ctx context.Context, task *api.TaskIn
 // pipelined task.
 //
 // The devices of a pipelined task are either free now, and it waits for
-// something else: the upstream plugin keeps them in flight, as before. Or the
-// task waits for the devices themselves: there is nothing to reserve upstream
-// yet, and the task gets a hold on them instead.
+// something else, for example CPU: the upstream plugin keeps them in flight,
+// as before. Or the task waits for the devices themselves: upstream Reserve
+// has nothing to reserve yet and fails, so the devices are recorded as
+// pipelined instead.
 func (pp *PredicatesPlugin) draReservePipelined(ssn *framework.Session, task *api.TaskInfo, cs fwk.CycleState, upstream fwk.ReservePlugin) *fwk.Status {
-	if drawait.MustWait(cs, task.NodeName) && pp.draHold(ssn, task, cs) {
+	// The filter marked the node DRAFutureIdle and nothing has changed since:
+	// the task gets the devices which the allocator picked then.
+	if picked, marked := util.GetDRAFutureIdleDevices(cs, task.NodeName); marked && picked.Version == pp.draVersion.Load() {
+		pp.draPipelined.set(task.UID, task.NodeName, picked.Devices)
 		return nil
 	}
-	status := upstream.Reserve(context.TODO(), cs, task.Pod, task.Pod.Spec.NodeName)
-	if !status.IsSuccess() && pp.draHold(ssn, task, cs) {
-		// A preemption dry run decides on a clone of the CycleState, so the
-		// wait mark was missing here although the task has to wait.
-		return nil
-	}
-	return status
-}
 
-// draHold promises the pipelined task the devices which it waits for on its
-// node. It returns false if its claims do not fit there after the release.
-func (pp *PredicatesPlugin) draHold(ssn *framework.Session, task *api.TaskInfo, cs fwk.CycleState) bool {
-	node, ok := ssn.Nodes[task.NodeName]
-	if !ok {
-		return false
+	status := upstream.Reserve(context.TODO(), cs, task.Pod, task.Pod.Spec.NodeName)
+	if status.IsSuccess() {
+		return status
+	}
+
+	// The task waits for devices, but those which the filter picked cannot be
+	// reused, so the allocator has to pick again:
+	//   - the state has changed since the node was filtered. The allocate
+	//     action filters all tasks of a job with nominated nodes before it
+	//     pipelines them, so two of them may have got the same devices;
+	//   - or there is no mark: a preemption dry run filters with a clone of
+	//     the CycleState, and removes pods which were not evicted yet then.
+	node, found := ssn.Nodes[task.NodeName]
+	if !found {
+		return status
 	}
 	devices, fits := pp.draFitsAfterRelease(context.TODO(), task, node, cs)
-	if fits {
-		pp.draHolds.set(task.UID, node.Name, devices)
+	if !fits {
+		return status
 	}
-	return fits
+	pp.draPipelined.set(task.UID, node.Name, devices)
+	return nil
+}
+
+// draStateChanged is called for every allocate and deallocate event: a task
+// was allocated, pipelined or evicted, or that was undone. The devices which
+// the allocator picked for a task before the event may be taken now, or may
+// no longer be released, so draReservePipelined does not reuse them.
+func (pp *PredicatesPlugin) draStateChanged() {
+	pp.draVersion.Add(1)
 }
 
 // draFitsAfterRelease reports whether the task's claims can be allocated on
 // node once the pods leaving it are gone, and which devices the allocator
-// picked for them.
+// picked for them. It is to DRA devices what
+// task.InitResreq.LessEqual(node.FutureIdle()) is to CPU and memory.
 func (pp *PredicatesPlugin) draFitsAfterRelease(ctx context.Context, task *api.TaskInfo, node *api.NodeInfo, cs fwk.CycleState) (sets.Set[structured.DeviceID], bool) {
 	mgr := pp.Handle.SharedDRAManager()
 	if mgr == nil {
 		return nil, false
 	}
-	released := draReleasedDevices(mgr, node, cs)
-	if released.Len() == 0 {
+	beingReleased := draDevicesBeingReleased(mgr, node, cs)
+	if beingReleased.Len() == 0 {
 		// Nobody leaves the node with devices, so waiting changes nothing.
 		return nil, false
 	}
@@ -172,9 +207,10 @@ func (pp *PredicatesPlugin) draFitsAfterRelease(ctx context.Context, task *api.T
 		klog.V(4).InfoS("Failed to list the allocated DRA devices", "err", err)
 		return nil, false
 	}
-	// Free the released devices before applying the holds: a device on hold
-	// may be one of those which a leaving pod still has.
-	taken.AllocatedDevices = taken.AllocatedDevices.Difference(released).Union(pp.draHolds.onNode(node.Name, task.UID))
+	// Free the devices being released before adding the pipelined ones: a
+	// device promised to a pipelined task is usually one which a leaving pod
+	// still has.
+	taken.AllocatedDevices = taken.AllocatedDevices.Difference(beingReleased).Union(pp.draPipelined.onNode(node.Name, task.UID))
 
 	// TODO: index the slices by node once per session instead of handing all
 	// of them to the allocator, like the upstream preemption code does.
@@ -193,7 +229,7 @@ func (pp *PredicatesPlugin) draFitsAfterRelease(ctx context.Context, task *api.T
 
 	picked := sets.New[structured.DeviceID]()
 	for i := range results {
-		draExclusiveDevices(&results[i], picked)
+		picked.Insert(draExclusiveDevices(&results[i])...)
 	}
 	klog.V(4).InfoS("ResourceClaims fit once devices are released", "task", klog.KObj(task.Pod), "node", node.Name, "devices", picked.Len())
 	return picked, true
@@ -218,15 +254,25 @@ func (pp *PredicatesPlugin) draPreemptionMightHelp(task *api.TaskInfo, node *api
 	return false
 }
 
-// draReleasedDevices returns the devices on node which are free once the
-// pods leaving it are gone. A claim only counts when every pod using it
-// leaves: no pod staying on the node uses it and it is reserved for nobody
-// else.
-func draReleasedDevices(mgr fwk.SharedDRAManager, node *api.NodeInfo, cs fwk.CycleState) sets.Set[structured.DeviceID] {
-	released := sets.New[structured.DeviceID]()
+// draDevicesBeingReleased returns the devices on node which are free once
+// the pods leaving it are gone. It is to DRA devices what node.Releasing is
+// to CPU and memory, but it is computed from the ResourceClaims of the
+// leaving pods when it is needed instead of being kept on NodeInfo.
+//
+// Only devices which are certainly freed count:
+//
+//   - Their claim must be used by leaving pods only. Preempting a claim which
+//     several pods share is not handled for now: the claim keeps its devices
+//     as long as one of its pods stays, so evicting some of them frees
+//     nothing. The devices only count when every pod using the claim leaves,
+//     that is, no pod staying on the node uses it and it is reserved for
+//     nobody else.
+//   - They must be allocated exclusively, see draExclusiveDevices.
+func draDevicesBeingReleased(mgr fwk.SharedDRAManager, node *api.NodeInfo, cs fwk.CycleState) sets.Set[structured.DeviceID] {
+	beingReleased := sets.New[structured.DeviceID]()
 	leaving := draLeavingPods(node, cs)
 	if len(leaving) == 0 {
-		return released
+		return beingReleased
 	}
 
 	usedByStayingPods := sets.New[types.NamespacedName]()
@@ -248,10 +294,10 @@ func draReleasedDevices(mgr fwk.SharedDRAManager, node *api.NodeInfo, cs fwk.Cyc
 			if allocation == nil || draReservedForOthers(claim, leaving) {
 				continue
 			}
-			draExclusiveDevices(allocation, released)
+			beingReleased.Insert(draExclusiveDevices(allocation)...)
 		}
 	}
-	return released
+	return beingReleased
 }
 
 // draLeavingPods returns the pods with ResourceClaims which are leaving node:
@@ -342,16 +388,22 @@ func draReservedForOthers(claim *resourceapi.ResourceClaim, leaving map[types.UI
 	return false
 }
 
-// draExclusiveDevices adds the exclusively allocated devices of allocation to
-// devices. Admin access does not block other allocations, and shares stay
-// counted, like in the upstream alpha implementation.
-func draExclusiveDevices(allocation *resourceapi.AllocationResult, devices sets.Set[structured.DeviceID]) {
+// draExclusiveDevices returns the devices of allocation which are allocated
+// exclusively.
+//
+// A device with admin access does not block other allocations. Shared devices
+// (consumable capacity) are not handled for now: they are neither counted as
+// being released nor promised to pipelined tasks, like in the upstream alpha
+// implementation.
+func draExclusiveDevices(allocation *resourceapi.AllocationResult) []structured.DeviceID {
+	var devices []structured.DeviceID
 	for _, result := range allocation.Devices.Results {
 		if ptr.Deref(result.AdminAccess, false) || result.ShareID != nil {
 			continue
 		}
-		devices.Insert(structured.MakeDeviceID(result.Driver, result.Pool, result.Device))
+		devices = append(devices, structured.MakeDeviceID(result.Driver, result.Pool, result.Device))
 	}
+	return devices
 }
 
 // draClaimNames returns the names of the ResourceClaims which the pod uses.
@@ -367,40 +419,43 @@ func draClaimNames(pod *v1.Pod) []types.NamespacedName {
 	return names
 }
 
-// draHolds are the devices promised to the tasks pipelined in this session.
-type draHolds struct {
-	mu    sync.RWMutex
-	holds map[api.TaskID]draHold
+// draPipelinedDevices are the devices promised to the tasks pipelined in this
+// session. They are to DRA devices what node.Pipelined is to CPU and memory:
+// taken for every task which is filtered after them.
+type draPipelinedDevices struct {
+	mu     sync.RWMutex
+	byTask map[api.TaskID]draTaskDevices
 }
 
-type draHold struct {
+// draTaskDevices are the devices promised to one pipelined task on its node.
+type draTaskDevices struct {
 	node    string
 	devices sets.Set[structured.DeviceID]
 }
 
-func (h *draHolds) set(task api.TaskID, node string, devices sets.Set[structured.DeviceID]) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.holds == nil {
-		h.holds = map[api.TaskID]draHold{}
+func (p *draPipelinedDevices) set(task api.TaskID, node string, devices sets.Set[structured.DeviceID]) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.byTask == nil {
+		p.byTask = map[api.TaskID]draTaskDevices{}
 	}
-	h.holds[task] = draHold{node: node, devices: devices}
+	p.byTask[task] = draTaskDevices{node: node, devices: devices}
 }
 
-func (h *draHolds) drop(task api.TaskID) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.holds, task)
+func (p *draPipelinedDevices) drop(task api.TaskID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.byTask, task)
 }
 
-// onNode returns the devices held on node for tasks other than except.
-func (h *draHolds) onNode(node string, except api.TaskID) sets.Set[structured.DeviceID] {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+// onNode returns the devices promised on node to tasks other than except.
+func (p *draPipelinedDevices) onNode(node string, except api.TaskID) sets.Set[structured.DeviceID] {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	devices := sets.New[structured.DeviceID]()
-	for task, hold := range h.holds {
-		if hold.node == node && task != except {
-			devices = devices.Union(hold.devices)
+	for task, promised := range p.byTask {
+		if promised.node == node && task != except {
+			devices = devices.Union(promised.devices)
 		}
 	}
 	return devices
