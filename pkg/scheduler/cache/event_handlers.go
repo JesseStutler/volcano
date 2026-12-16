@@ -25,7 +25,6 @@ package cache
 import (
 	"context"
 	"fmt"
-	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -36,15 +35,13 @@ import (
 	sv1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/component-helpers/storage/ephemeral"
-	storagehelpers "k8s.io/component-helpers/storage/volume"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/topology"
+	kubeschedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/utils/cpuset"
 
 	nodeinfov1alpha1 "volcano.sh/apis/pkg/apis/nodeinfo/v1alpha1"
@@ -56,10 +53,9 @@ import (
 	"volcano.sh/apis/pkg/apis/utils"
 	schedulingapi "volcano.sh/volcano/pkg/scheduler/api"
 	"volcano.sh/volcano/pkg/scheduler/metrics"
+	"volcano.sh/volcano/pkg/scheduler/unschedulable"
 	schedulercache "volcano.sh/volcano/pkg/schedulercommon/cache"
 )
-
-var DefaultAttachableVolumeQuantity int64 = math.MaxInt32
 
 func isTerminated(status schedulingapi.TaskStatus) bool {
 	return status == schedulingapi.Succeeded || status == schedulingapi.Failed
@@ -83,148 +79,6 @@ func (sc *SchedulerCache) getOrCreateJob(pi *schedulingapi.TaskInfo) *scheduling
 	return sc.Jobs[pi.Job]
 }
 
-// addPodCSIVolumesToTask counts the csi volumes used by task
-// @Lily922 TODO: support counting shared volumes. Currently, if two different pods use the same attachable volume
-// and scheduled on the same nodes the volume will be count twice, but actually only use one attachable limit resource
-func (sc *SchedulerCache) addPodCSIVolumesToTask(pi *schedulingapi.TaskInfo) error {
-	volumes, err := sc.getPodCSIVolumes(pi.Pod)
-	if err != nil {
-		klog.Errorf("got pod csi attachment persistent volumes count error: %s", err.Error())
-		return err
-	}
-
-	for key, count := range volumes {
-		pi.Resreq.AddScalar(key, float64(count))
-	}
-	return nil
-}
-
-func (sc *SchedulerCache) getPodCSIVolumes(pod *v1.Pod) (map[v1.ResourceName]int64, error) {
-	volumes := make(map[v1.ResourceName]int64)
-	for _, vol := range pod.Spec.Volumes {
-		pvcName := ""
-		isEphemeral := false
-		switch {
-		case vol.PersistentVolumeClaim != nil:
-			// Normal CSI volume can only be used through PVC
-			pvcName = vol.PersistentVolumeClaim.ClaimName
-		case vol.Ephemeral != nil:
-			// Generic ephemeral inline volumes also use a PVC,
-			// just with a computed name and certain ownership.
-			// That is checked below once the pvc object is
-			// retrieved.
-			pvcName = ephemeral.VolumeClaimName(pod, &vol)
-			isEphemeral = true
-		default:
-			// @Lily922 TODO: support Inline volumes.
-			// Inline volume is not supported now
-			continue
-		}
-		if pvcName == "" {
-			return volumes, fmt.Errorf("PersistentVolumeClaim had no name")
-		}
-
-		pvc, err := sc.pvcInformer.Lister().PersistentVolumeClaims(pod.Namespace).Get(pvcName)
-		if err != nil {
-			// A PVC ADD event can reach the scheduler's PVC informer after
-			// the pod's ADD reaches the pod informer (e.g. a pod created
-			// together with an OnDemand PVC). When the PVC is simply not
-			// found yet, wrap the error in pendingPVCError so addPod adds
-			// the task to the cache and re-queues it for resync instead of
-			// dropping the pod. Any other lookup error is fatal as before.
-			if errors.IsNotFound(err) {
-				return volumes, &pendingPVCError{
-					err: fmt.Errorf("looking up PVC %s/%s: %w", pod.Namespace, pvcName, err),
-				}
-			}
-			return volumes, fmt.Errorf("looking up PVC %s/%s: %v", pod.Namespace, pvcName, err)
-		}
-		// The PVC for an ephemeral volume must be owned by the pod.
-		if isEphemeral {
-			if err := ephemeral.VolumeIsForPod(pod, pvc); err != nil {
-				return volumes, err
-			}
-		}
-
-		driverName := sc.getCSIDriverInfo(pvc)
-		if sc.isIgnoredProvisioner(driverName) {
-			klog.V(5).InfoS("Provisioner ignored, skip count pod pvc num", "driverName", driverName)
-			continue
-		}
-		if driverName == "" {
-			klog.V(5).InfoS("Could not find a CSI driver name for pvc(%s/%s), not counting volume", pvc.Namespace, pvc.Name)
-			continue
-		}
-
-		// Count all csi volumes in cache, because the storage may change from unattachable volumes to attachable volumes after
-		// the cache set up, in this case it is very difficult to refresh all task caches.
-		// For unattachable volume, set the limits number to a very large value, in this way, scheduling will never
-		// be limited due to insufficient quantity of it.
-		k := csiAttachLimitResourceName(driverName)
-		if _, ok := volumes[k]; !ok {
-			volumes[k] = 1
-		} else {
-			volumes[k] += 1
-		}
-	}
-	return volumes, nil
-}
-
-func (sc *SchedulerCache) isIgnoredProvisioner(driverName string) bool {
-	return sc.IgnoredCSIProvisioners.Has(driverName)
-}
-
-func (sc *SchedulerCache) getCSIDriverInfo(pvc *v1.PersistentVolumeClaim) string {
-	pvName := pvc.Spec.VolumeName
-
-	if pvName == "" {
-		klog.V(5).Infof("PV had no name for pvc <%s>", klog.KObj(pvc))
-		return sc.getCSIDriverInfoFromSC(pvc)
-	}
-
-	pv, err := sc.pvInformer.Lister().Get(pvName)
-	if err != nil {
-		klog.V(5).InfoS("Failed to get pv <%s> for pvc <%s>: %v", klog.KRef("", pvName), klog.KObj(pvc), err)
-		// If we can't fetch PV associated with PVC, may be it got deleted
-		// or PVC was prebound to a PVC that hasn't been created yet.
-		// fallback to using StorageClass for volume counting
-		return sc.getCSIDriverInfoFromSC(pvc)
-	}
-
-	csiSource := pv.Spec.PersistentVolumeSource.CSI
-	if csiSource == nil {
-		// @Lily922 TODO: support non-CSI volumes and migrating pvc
-		// CSIMigration is not supported now.
-		klog.Warningf("Not support non-csi pvc.")
-		return ""
-	}
-
-	return csiSource.Driver
-}
-
-// getCSIDriverInfoFromSC get the name of the csi driver through the sc of the pvc.
-func (sc *SchedulerCache) getCSIDriverInfoFromSC(pvc *v1.PersistentVolumeClaim) string {
-	scName := storagehelpers.GetPersistentVolumeClaimClass(pvc)
-
-	// If StorageClass is not set or not found, then PVC must be using immediate binding mode
-	// and hence it must be bound before scheduling. So it is safe to not count it.
-	if scName == "" {
-		klog.V(3).Infof("PVC <%s> has no StorageClass", klog.KObj(pvc))
-		return ""
-	}
-
-	storageClass, err := sc.scInformer.Lister().Get(scName)
-	if err != nil {
-		klog.Errorf("Failed to get StorageClass for pvc <%s>: %v", klog.KObj(pvc), err)
-		return ""
-	}
-
-	if driverName, ok := storageClass.Parameters["csi.storage.k8s.io/csi-driver-name"]; ok {
-		return driverName
-	}
-	return storageClass.Provisioner
-}
-
 func (sc *SchedulerCache) addTask(pi *schedulingapi.TaskInfo) error {
 	if len(pi.NodeName) != 0 {
 		if _, found := sc.Nodes[pi.NodeName]; !found {
@@ -245,6 +99,9 @@ func (sc *SchedulerCache) addTask(pi *schedulingapi.TaskInfo) error {
 	job := sc.getOrCreateJob(pi)
 	if job != nil {
 		job.AddTaskInfo(pi)
+		if pi.OccupiesTopologyDomain() {
+			job.TaskPlacementGeneration++
+		}
 	}
 
 	return nil
@@ -252,11 +109,9 @@ func (sc *SchedulerCache) addTask(pi *schedulingapi.TaskInfo) error {
 
 func (sc *SchedulerCache) NewTaskInfo(pod *v1.Pod) (*schedulingapi.TaskInfo, error) {
 	taskInfo := schedulingapi.NewTaskInfo(pod)
-	if err := sc.addPodCSIVolumesToTask(taskInfo); err != nil {
-		return taskInfo, err
-	}
-	// Update BestEffort because the InitResreq maybe changes
-	taskInfo.BestEffort = taskInfo.InitResreq.IsEmpty()
+	// CSI volume attach limits are enforced solely by the upstream NodeVolumeLimits
+	// (CSILimits) predicate, which deduplicates shared volumes by volume handle.
+	// Volcano no longer models them as a per-task scalar resource.
 	draResreq, claimDRAResreq, claimKeys, err := sc.buildTaskDRAInfo(pod)
 	if err != nil {
 		return taskInfo, err
@@ -273,22 +128,6 @@ func (sc *SchedulerCache) addPod(pod *v1.Pod) error {
 	if err != nil {
 		if isPendingDRAResourceClaimError(err) {
 			klog.V(4).Infof("DRA ResourceClaim for pod <%s/%s> is not ready, add task to cache and retry: %v", pod.Namespace, pod.Name, err)
-			if addErr := sc.addTask(pi); addErr != nil {
-				return addErr
-			}
-			sc.resyncTask(pi)
-			return nil
-		}
-		// Recover from a Pod ADD that races ahead of its PVC ADD on the
-		// informers: the referenced PVC is not yet in the scheduler's PVC
-		// informer. Add the task to the cache and enqueue it for resync so
-		// syncTask re-fetches the pod once the PVC syncs, rather than
-		// dropping it (resyncTask on a task never added to sc.Jobs would be
-		// Forgotten by processResyncTask and lost). Same pattern as the DRA
-		// branch above. Only PVC-not-found is recovered here; other errors
-		// fall through to the drop path below.
-		if isPendingPVCError(err) {
-			klog.V(4).Infof("PVC for pod <%s/%s> not yet in informer cache, add task and retry: %v", pod.Namespace, pod.Name, err)
 			if addErr := sc.addTask(pi); addErr != nil {
 				return addErr
 			}
@@ -361,6 +200,14 @@ func (sc *SchedulerCache) updatePod(oldPod, newPod *v1.Pod) error {
 		return nil
 	}
 
+	oldTask := schedulingapi.NewTaskInfo(oldPod)
+	var placementGeneration uint64
+	if job := sc.Jobs[oldTask.Job]; job != nil {
+		placementGeneration = job.TaskPlacementGeneration
+		if cached := job.Tasks[oldTask.UID]; cached != nil {
+			oldTask = cached
+		}
+	}
 	if err := sc.deletePod(oldPod); err != nil {
 		return err
 	}
@@ -368,7 +215,19 @@ func (sc *SchedulerCache) updatePod(oldPod, newPod *v1.Pod) error {
 	if len(utils.GetController(newPod)) == 0 {
 		newPod.OwnerReferences = oldPod.OwnerReferences
 	}
-	return sc.addPod(newPod)
+	if err := sc.addPod(newPod); err != nil {
+		return err
+	}
+	newTask := schedulingapi.NewTaskInfo(newPod)
+	if job := sc.Jobs[newTask.Job]; job != nil && oldTask.Job == newTask.Job && oldTask.UID == newTask.UID {
+		// delete/add is an implementation detail of a Pod update. Coalesce it
+		// when neither occupied Node nor SubJob membership can have changed.
+		if oldTask.NodeName == newTask.NodeName && oldTask.OccupiesTopologyDomain() == newTask.OccupiesTopologyDomain() &&
+			oldTask.TaskRole == newTask.TaskRole && reflect.DeepEqual(oldTask.Pod.Labels, newPod.Labels) {
+			job.TaskPlacementGeneration = placementGeneration
+		}
+	}
+	return nil
 }
 
 func (sc *SchedulerCache) clearUnassignedNumaTask(ti *schedulingapi.TaskInfo) {
@@ -388,6 +247,9 @@ func (sc *SchedulerCache) deleteTask(ti *schedulingapi.TaskInfo) error {
 	if len(ti.Job) != 0 {
 		if job, found := sc.Jobs[ti.Job]; found {
 			job.DeleteTaskInfo(ti)
+			if ti.OccupiesTopologyDomain() {
+				job.TaskPlacementGeneration++
+			}
 		} else {
 			klog.Warningf("Failed to find Job <%v> for Task <%v/%v> in cache.", ti.Job, ti.Namespace, ti.Name)
 		}
@@ -448,6 +310,80 @@ func (sc *SchedulerCache) deletePod(pod *v1.Pod) error {
 	return nil
 }
 
+func unschedulableJobIDForPod(pod *v1.Pod) (schedulingapi.JobID, bool) {
+	if pod == nil {
+		return "", false
+	}
+	groupName := pod.Annotations[schedulingv1beta1.KubeGroupNameAnnotationKey]
+	if groupName == "" {
+		return "", false
+	}
+	return schedulingapi.JobID(fmt.Sprintf("%s/%s", pod.Namespace, groupName)), true
+}
+
+func (sc *SchedulerCache) invalidateUnschedulableJobForPod(pod *v1.Pod) {
+	if sc.unschedulableJobCache == nil {
+		return
+	}
+	if jobID, ok := unschedulableJobIDForPod(pod); ok {
+		sc.unschedulableJobCache.Invalidate(jobID)
+	}
+}
+
+// invalidateUnschedulableJobsForPodUpdate removes cached results when a Pod
+// moves between Jobs or changes scheduling inputs within the same Job.
+func (sc *SchedulerCache) invalidateUnschedulableJobsForPodUpdate(oldPod, newPod *v1.Pod, schedulingInputsChanged bool) {
+	oldJobID, oldHasJob := unschedulableJobIDForPod(oldPod)
+	newJobID, newHasJob := unschedulableJobIDForPod(newPod)
+	jobAssignmentChanged := oldHasJob != newHasJob || oldJobID != newJobID
+	if jobAssignmentChanged {
+		if oldHasJob {
+			sc.unschedulableJobCache.Invalidate(oldJobID)
+		}
+		if newHasJob {
+			sc.unschedulableJobCache.Invalidate(newJobID)
+		}
+		return
+	}
+	if schedulingInputsChanged && newHasJob {
+		sc.unschedulableJobCache.Invalidate(newJobID)
+	}
+}
+
+// handleUnschedulableJobCachePodUpdate invalidates cached scheduling results
+// affected by the Pod update and dispatches the corresponding scheduling events.
+func (sc *SchedulerCache) handleUnschedulableJobCachePodUpdate(oldPod, newPod *v1.Pod) {
+	if sc.unschedulableJobCache == nil {
+		return
+	}
+
+	// A terminal Pod releases all of its node resources, so dispatch it as a
+	// Delete event to subscribers that react to resource release.
+	terminalRelease := !schedulingapi.CompletedStatus(schedulingapi.GetTaskStatus(oldPod)) &&
+		schedulingapi.CompletedStatus(schedulingapi.GetTaskStatus(newPod))
+	podBecameAssigned := oldPod.Spec.NodeName == "" && newPod.Spec.NodeName != ""
+	events := kubeschedulerframework.PodSchedulingPropertiesChange(newPod, oldPod, false)
+	schedulingInputsChanged := terminalRelease || podBecameAssigned || slices.ContainsFunc(events, func(event fwk.ClusterEvent) bool {
+		// A larger request cannot relax a cached rejection.
+		return event.ActionType != fwk.Update && event.ActionType != fwk.UpdatePodScaleUp
+	})
+	sc.invalidateUnschedulableJobsForPodUpdate(oldPod, newPod, schedulingInputsChanged)
+
+	if terminalRelease {
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Pod, ActionType: fwk.Delete}, oldPod, nil)
+		return
+	}
+	if podBecameAssigned {
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Pod, ActionType: fwk.Add}, nil, newPod)
+	}
+	for _, event := range events {
+		if podBecameAssigned && event.ActionType == fwk.Update {
+			continue
+		}
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Pod, ActionType: event.ActionType}, oldPod, newPod)
+	}
+}
+
 // AddPod add pod to scheduler cache
 func (sc *SchedulerCache) AddPod(obj interface{}) {
 	pod, ok := obj.(*v1.Pod)
@@ -457,9 +393,8 @@ func (sc *SchedulerCache) AddPod(obj interface{}) {
 	}
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
 	err := sc.addPod(pod)
+	sc.Mutex.Unlock()
 	if err != nil {
 		klog.Errorf("Failed to add pod <%s/%s> into cache: %v",
 			pod.Namespace, pod.Name, err)
@@ -467,6 +402,10 @@ func (sc *SchedulerCache) AddPod(obj interface{}) {
 	}
 	if pod.Spec.NodeName == "" {
 		metrics.UpdateTaskScheduleDuration(metrics.TaskStageWatched, metrics.Duration(pod.CreationTimestamp.Time))
+	}
+	if sc.unschedulableJobCache != nil {
+		sc.invalidateUnschedulableJobForPod(pod)
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Pod, ActionType: fwk.Add}, nil, pod)
 	}
 	klog.V(3).Infof("Added pod <%s/%v> into cache.", pod.Namespace, pod.Name)
 }
@@ -485,14 +424,14 @@ func (sc *SchedulerCache) UpdatePod(oldObj, newObj interface{}) {
 	}
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
 	err := sc.updatePod(oldPod, newPod)
+	sc.Mutex.Unlock()
 	if err != nil {
 		klog.Errorf("Failed to update pod %v in cache: %v", oldPod.Name, err)
 		return
 	}
 
+	sc.handleUnschedulableJobCachePodUpdate(oldPod, newPod)
 	klog.V(4).Infof("Updated pod <%s/%v> in cache.", oldPod.Namespace, oldPod.Name)
 }
 
@@ -515,13 +454,17 @@ func (sc *SchedulerCache) DeletePod(obj interface{}) {
 	}
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
 	sc.clearUnassignedNumaPod(pod)
 	err := sc.deletePod(pod)
+	sc.Mutex.Unlock()
 	if err != nil {
 		klog.Errorf("Failed to delete pod %v from cache: %v", pod.Name, err)
 		return
+	}
+
+	if sc.unschedulableJobCache != nil {
+		sc.invalidateUnschedulableJobForPod(pod)
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Pod, ActionType: fwk.Delete}, pod, nil)
 	}
 	klog.V(3).Infof("Deleted pod <%s/%v> from cache.", pod.Namespace, pod.Name)
 }
@@ -677,10 +620,27 @@ func (sc *SchedulerCache) DeleteNode(obj interface{}) {
 	sc.hyperNodesQueue.Add(schedulercache.QueueObjectWrapper{Object: string(hyperNodeEventSourceNode) + "/" + node.Name, IsInInitialList: false})
 }
 
+// nodeObject returns the cached Node pointer under the cache lock. Callers must
+// treat it as read-only. NodeInfo.SetNode replaces this pointer instead of
+// mutating the old object, so it remains a stable oldObj for QueueingHints after
+// the cache entry is updated or removed.
+func (sc *SchedulerCache) nodeObject(nodeName string) *v1.Node {
+	sc.Mutex.Lock()
+	defer sc.Mutex.Unlock()
+	if nodeInfo := sc.Nodes[nodeName]; nodeInfo != nil {
+		return nodeInfo.Node
+	}
+	return nil
+}
+
 func (sc *SchedulerCache) SyncNode(nodeName string) error {
 	node, err := sc.nodeInformer.Lister().Get(nodeName)
 	if err != nil {
 		if errors.IsNotFound(err) {
+			var oldNode *v1.Node
+			if sc.unschedulableJobCache != nil {
+				oldNode = sc.nodeObject(nodeName)
+			}
 			deleteErr := sc.RemoveNode(nodeName)
 			if deleteErr != nil {
 				klog.Errorf("Failed to delete node <%s> and remove from cache: %s", nodeName, deleteErr.Error())
@@ -688,6 +648,9 @@ func (sc *SchedulerCache) SyncNode(nodeName string) error {
 			}
 
 			klog.V(3).Infof("Node <%s> was deleted, removed from cache.", nodeName)
+			if sc.unschedulableJobCache != nil && oldNode != nil {
+				sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.Delete}, oldNode, nil)
+			}
 			return nil
 		}
 		klog.Errorf("Failed to get node %s, error: %v", nodeName, err)
@@ -697,14 +660,25 @@ func (sc *SchedulerCache) SyncNode(nodeName string) error {
 	if !sc.nodeCanAddCache(node) {
 		return nil
 	}
+	var oldNode *v1.Node
+	if sc.unschedulableJobCache != nil {
+		oldNode = sc.nodeObject(nodeName)
+	}
 	nodeCopy := node.DeepCopy()
-	csiNode, err := sc.csiNodeInformer.Lister().Get(nodeName)
-	if err == nil {
-		sc.setCSIResourceOnNode(csiNode, nodeCopy)
-	} else if !errors.IsNotFound(err) {
+	if err := sc.AddOrUpdateNode(nodeCopy); err != nil {
 		return err
 	}
-	return sc.AddOrUpdateNode(nodeCopy)
+	if sc.unschedulableJobCache == nil {
+		return nil
+	}
+	if oldNode == nil {
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.Add}, nil, nodeCopy)
+		return nil
+	}
+	for _, event := range kubeschedulerframework.NodeSchedulingPropertiesChange(nodeCopy, oldNode) {
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: fwk.Node, ActionType: event.ActionType}, oldNode, nodeCopy)
+	}
+	return nil
 }
 
 func (sc *SchedulerCache) nodeCanAddCache(node *v1.Node) bool {
@@ -815,6 +789,7 @@ func (sc *SchedulerCache) triggerUpdateHyperNode(name string) error {
 		klog.V(3).InfoS("No need to update hyperNode cache when node added or deleted")
 		return nil
 	}
+	resolvedNodesBeforeUpdate := sc.HyperNodesInfo.RealNodesSet()
 
 	for leafNode := range leafNodes {
 		hn := sc.HyperNodesInfo.HyperNode(leafNode)
@@ -827,7 +802,12 @@ func (sc *SchedulerCache) triggerUpdateHyperNode(name string) error {
 			klog.ErrorS(err, "Failed to get node regex match leaf hyperNode", "nodeName", name, "hyperNodeName", hn.Name)
 			continue
 		}
-		if !match {
+		// Rebuild both newly matching HyperNodes and HyperNodes that contained
+		// the Node before this event. The latter is required when a label update
+		// moves a Node out of a label selector, or when a deleted Node can no
+		// longer be read from the informer lister.
+		wasMember := resolvedNodesBeforeUpdate[leafNode].Has(name)
+		if !match && !wasMember {
 			continue
 		}
 
@@ -859,17 +839,17 @@ func getJobID(pg *schedulingapi.PodGroup) schedulingapi.JobID {
 
 // Assumes that lock is already acquired.
 func (sc *SchedulerCache) setPodGroup(ss *schedulingapi.PodGroup) error {
+	queueID, err := resolveQueueReference(ss.Namespace, ss.Spec.Queue, sc.defaultQueue)
+	if err != nil {
+		return err
+	}
 	job := getJobID(ss)
 	if _, found := sc.Jobs[job]; !found {
 		sc.Jobs[job] = schedulingapi.NewJobInfo(job)
 	}
 
 	sc.Jobs[job].SetPodGroup(ss)
-
-	// TODO(k82cn): set default queue in admission.
-	if len(ss.Spec.Queue) == 0 {
-		sc.Jobs[job].Queue = schedulingapi.QueueID(sc.defaultQueue)
-	}
+	sc.Jobs[job].Queue = queueID
 
 	metrics.UpdateE2eSchedulingStartTimeByJob(sc.Jobs[job].Name, string(sc.Jobs[job].Queue), sc.Jobs[job].Namespace,
 		sc.Jobs[job].CreationTimestamp.Time)
@@ -879,6 +859,34 @@ func (sc *SchedulerCache) setPodGroup(ss *schedulingapi.PodGroup) error {
 // Assumes that lock is already acquired.
 func (sc *SchedulerCache) updatePodGroup(newPodGroup *schedulingapi.PodGroup) error {
 	return sc.setPodGroup(newPodGroup)
+}
+
+// podGroupSchedulingInputsChanged returns true when a PodGroup update can
+// change scheduling. JobAllocatedHyperNode is ignored because it is scheduler
+// output rather than scheduling input.
+func podGroupSchedulingInputsChanged(oldPodGroup, newPodGroup *schedulingv1beta1.PodGroup) bool {
+	if !equality.Semantic.DeepEqual(oldPodGroup.Spec, newPodGroup.Spec) ||
+		!equality.Semantic.DeepEqual(oldPodGroup.Labels, newPodGroup.Labels) {
+		return true
+	}
+
+	for key, oldValue := range oldPodGroup.Annotations {
+		if key == schedulingapi.JobAllocatedHyperNode {
+			continue
+		}
+		if newValue, found := newPodGroup.Annotations[key]; !found || newValue != oldValue {
+			return true
+		}
+	}
+	for key := range newPodGroup.Annotations {
+		if key == schedulingapi.JobAllocatedHyperNode {
+			continue
+		}
+		if _, found := oldPodGroup.Annotations[key]; !found {
+			return true
+		}
+	}
+	return false
 }
 
 // Assumes that lock is already acquired.
@@ -916,11 +924,14 @@ func (sc *SchedulerCache) AddPodGroupV1beta1(obj interface{}) {
 	klog.V(4).Infof("Add PodGroup(%s) into cache, spec(%#v)", ss.Name, ss.Spec)
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
-	if err := sc.setPodGroup(pg); err != nil {
+	err := sc.setPodGroup(pg)
+	sc.Mutex.Unlock()
+	if err != nil {
 		klog.Errorf("Failed to add PodGroup %s into cache: %v", ss.Name, err)
 		return
+	}
+	if sc.unschedulableJobCache != nil {
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: unschedulable.PodGroupEvent, ActionType: fwk.Add}, nil, pg)
 	}
 }
 
@@ -940,6 +951,8 @@ func (sc *SchedulerCache) UpdatePodGroupV1beta1(oldObj, newObj interface{}) {
 	if oldSS.ResourceVersion == newSS.ResourceVersion {
 		return
 	}
+	cacheEnabled := sc.unschedulableJobCache != nil
+	schedulingInputsChanged := cacheEnabled && podGroupSchedulingInputsChanged(oldSS, newSS)
 
 	podgroup := scheduling.PodGroup{}
 	if err := scheme.Scheme.Convert(newSS, &podgroup, nil); err != nil {
@@ -952,12 +965,25 @@ func (sc *SchedulerCache) UpdatePodGroupV1beta1(oldObj, newObj interface{}) {
 	pg := &schedulingapi.PodGroup{PodGroup: podgroup, Version: schedulingapi.PodGroupVersionV1Beta1}
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
-	if err := sc.updatePodGroup(pg); err != nil {
+	err := sc.updatePodGroup(pg)
+	sc.Mutex.Unlock()
+	if err != nil {
 		klog.Errorf("Failed to update SchedulingSpec %s into cache: %v", pg.Name, err)
 		return
 	}
+	if !cacheEnabled {
+		return
+	}
+	if schedulingInputsChanged {
+		jobID := schedulingapi.JobID(fmt.Sprintf("%s/%s", newSS.Namespace, newSS.Name))
+		sc.unschedulableJobCache.Invalidate(jobID)
+	}
+	oldPg := &schedulingapi.PodGroup{Version: schedulingapi.PodGroupVersionV1Beta1}
+	oldConverted := scheduling.PodGroup{}
+	if err := scheme.Scheme.Convert(oldSS, &oldConverted, nil); err == nil {
+		oldPg.PodGroup = oldConverted
+	}
+	sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: unschedulable.PodGroupEvent, ActionType: fwk.Update}, oldPg, pg)
 }
 
 // DeletePodGroupV1beta1 delete podgroup from scheduler cache
@@ -979,14 +1005,25 @@ func (sc *SchedulerCache) DeletePodGroupV1beta1(obj interface{}) {
 	}
 
 	jobID := schedulingapi.JobID(fmt.Sprintf("%s/%s", ss.Namespace, ss.Name))
-
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
-	if err := sc.deletePodGroup(jobID); err != nil {
+	err := sc.deletePodGroup(jobID)
+	sc.Mutex.Unlock()
+	if err != nil {
 		klog.Errorf("Failed to delete podgroup %s from cache: %v", ss.Name, err)
 		return
 	}
+	if sc.unschedulableJobCache == nil {
+		return
+	}
+	sc.unschedulableJobCache.Invalidate(jobID)
+
+	podgroup := scheduling.PodGroup{}
+	if err := scheme.Scheme.Convert(ss, &podgroup, nil); err != nil {
+		klog.Errorf("Failed to convert podgroup from %T to %T", ss, podgroup)
+		return
+	}
+	pg := &schedulingapi.PodGroup{PodGroup: podgroup, Version: schedulingapi.PodGroupVersionV1Beta1}
+	sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: unschedulable.PodGroupEvent, ActionType: fwk.Delete}, pg, nil)
 }
 
 // AddQueueV1beta1 add queue to scheduler cache
@@ -1004,10 +1041,12 @@ func (sc *SchedulerCache) AddQueueV1beta1(obj interface{}) {
 	}
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
-
 	klog.V(4).Infof("Add Queue(%s) into cache, spec(%#v)", ss.Name, ss.Spec)
 	sc.addQueue(queue)
+	sc.Mutex.Unlock()
+	if sc.unschedulableJobCache != nil {
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: unschedulable.QueueEvent, ActionType: fwk.Add}, nil, queue)
+	}
 }
 
 // UpdateQueueV1beta1 update queue to scheduler cache
@@ -1032,10 +1071,21 @@ func (sc *SchedulerCache) UpdateQueueV1beta1(oldObj, newObj interface{}) {
 		klog.Errorf("Failed to convert queue from %T to %T", newSS, newQueue)
 		return
 	}
+	var oldQueue *scheduling.Queue
+	if sc.unschedulableJobCache != nil {
+		oldQueue = &scheduling.Queue{}
+		if err := scheme.Scheme.Convert(oldSS, oldQueue, nil); err != nil {
+			klog.Errorf("Failed to convert queue from %T to %T", oldSS, oldQueue)
+			return
+		}
+	}
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
 	sc.updateQueue(newQueue)
+	sc.Mutex.Unlock()
+	if sc.unschedulableJobCache != nil {
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: unschedulable.QueueEvent, ActionType: fwk.Update}, oldQueue, newQueue)
+	}
 }
 
 // DeleteQueueV1beta1 delete queue from the scheduler cache
@@ -1057,8 +1107,16 @@ func (sc *SchedulerCache) DeleteQueueV1beta1(obj interface{}) {
 	}
 
 	sc.Mutex.Lock()
-	defer sc.Mutex.Unlock()
 	sc.deleteQueue(schedulingapi.QueueID(ss.Name))
+	sc.Mutex.Unlock()
+	if sc.unschedulableJobCache != nil {
+		queue := &scheduling.Queue{}
+		if err := scheme.Scheme.Convert(ss, queue, nil); err != nil {
+			klog.Errorf("Failed to convert queue from %T to %T", ss, queue)
+			return
+		}
+		sc.unschedulableJobCache.OnEvent(fwk.ClusterEvent{Resource: unschedulable.QueueEvent, ActionType: fwk.Delete}, queue, nil)
+	}
 }
 
 func (sc *SchedulerCache) addQueue(queue *scheduling.Queue) {
@@ -1073,8 +1131,60 @@ func (sc *SchedulerCache) updateQueue(queue *scheduling.Queue) {
 func (sc *SchedulerCache) deleteQueue(id schedulingapi.QueueID) {
 	if queue, ok := sc.Queues[id]; ok {
 		delete(sc.Queues, id)
-		metrics.DeleteQueueMetrics(queue.Name)
+		metrics.DeleteQueueMetrics(string(queue.UID))
 	}
+}
+
+func (sc *SchedulerCache) AddNamespaceQueueV1beta1(obj interface{}) {
+	queue, ok := obj.(*schedulingv1beta1.NamespaceQueue)
+	if !ok {
+		klog.Errorf("Cannot convert to NamespaceQueue: %v", obj)
+		return
+	}
+	internal := &scheduling.NamespaceQueue{}
+	if err := scheme.Scheme.Convert(queue, internal, nil); err != nil {
+		klog.Errorf("Failed to convert NamespaceQueue %s/%s: %v", queue.Namespace, queue.Name, err)
+		return
+	}
+	info, err := schedulingapi.NewNamespaceQueueInfo(internal)
+	if err != nil {
+		klog.Errorf("Failed to build NamespaceQueueInfo %s/%s: %v", queue.Namespace, queue.Name, err)
+		return
+	}
+	sc.Mutex.Lock()
+	sc.Queues[info.UID] = info
+	sc.Mutex.Unlock()
+}
+
+func (sc *SchedulerCache) UpdateNamespaceQueueV1beta1(oldObj, newObj interface{}) {
+	oldQueue, ok := oldObj.(*schedulingv1beta1.NamespaceQueue)
+	if !ok {
+		return
+	}
+	newQueue, ok := newObj.(*schedulingv1beta1.NamespaceQueue)
+	if !ok || oldQueue.ResourceVersion == newQueue.ResourceVersion {
+		return
+	}
+	sc.AddNamespaceQueueV1beta1(newQueue)
+}
+
+func (sc *SchedulerCache) DeleteNamespaceQueueV1beta1(obj interface{}) {
+	var queue *schedulingv1beta1.NamespaceQueue
+	switch value := obj.(type) {
+	case *schedulingv1beta1.NamespaceQueue:
+		queue = value
+	case cache.DeletedFinalStateUnknown:
+		var ok bool
+		queue, ok = value.Obj.(*schedulingv1beta1.NamespaceQueue)
+		if !ok {
+			return
+		}
+	default:
+		return
+	}
+	sc.Mutex.Lock()
+	delete(sc.Queues, schedulingapi.NamespaceQueueID(queue.Namespace, queue.Name))
+	sc.Mutex.Unlock()
 }
 
 // DeletePriorityClass delete priorityclass from the scheduler cache
@@ -1376,50 +1486,6 @@ func (sc *SchedulerCache) AddJob(obj interface{}) {
 	sc.Mutex.Lock()
 	defer sc.Mutex.Unlock()
 	sc.Jobs[job.UID] = job
-}
-
-// csiAttachLimitResourceName returns the node ResourceName used for per-CSI-driver volume attach limits.
-// This must stay aligned with kubelet naming (formerly k8s.io/kubernetes/pkg/volume/util.GetCSIAttachLimitKey).
-func csiAttachLimitResourceName(driverName string) v1.ResourceName {
-	return v1.ResourceName("attachable-volumes-csi-" + strings.ReplaceAll(driverName, "/", "-"))
-}
-
-func (sc *SchedulerCache) setCSIResourceOnNode(csiNode *sv1.CSINode, node *v1.Node) {
-	if csiNode == nil || node == nil {
-		return
-	}
-
-	csiResources := make(map[v1.ResourceName]resource.Quantity)
-	for i := range csiNode.Spec.Drivers {
-		d := csiNode.Spec.Drivers[i]
-		k := csiAttachLimitResourceName(d.Name)
-		if d.Allocatable != nil && d.Allocatable.Count != nil {
-			csiResources[k] = *resource.NewScaledQuantity(int64(*d.Allocatable.Count), -3)
-		} else {
-			// Count all csi volumes in cache, because the storage may change from unattachable volumes to attachable volumes after
-			// the cache set up, in this case it is very difficult to refresh all task caches.
-			// For unattachable volume, set the limits number to a very large value, in this way, scheduling will never
-			// be limited due to insufficient quantity of it.
-			csiResources[k] = *resource.NewScaledQuantity(DefaultAttachableVolumeQuantity, -3)
-		}
-	}
-
-	if len(csiResources) == 0 {
-		return
-	}
-
-	if node.Status.Allocatable == nil {
-		node.Status.Allocatable = make(map[v1.ResourceName]resource.Quantity)
-	}
-
-	if node.Status.Capacity == nil {
-		node.Status.Capacity = make(map[v1.ResourceName]resource.Quantity)
-	}
-
-	for resourceName, quantity := range csiResources {
-		node.Status.Allocatable[resourceName] = quantity
-		node.Status.Capacity[resourceName] = quantity
-	}
 }
 
 // AddHyperNode adds hyperNode name to the hyperNodesQueue.
