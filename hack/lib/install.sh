@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+source "$(dirname "${BASH_SOURCE[0]}")/k8s-versions.sh"
+
 VOLCANO_IMAGE_NAMES=(
   "vc-controller-manager"
   "vc-hypernode-controller-manager"
@@ -104,8 +106,10 @@ function check-kind {
   echo "Checking kind"
   which kind >/dev/null 2>&1
   if [[ $? -ne 0 ]]; then
-    echo "Installing kind ..."
-    GOOS=${OS} go install sigs.k8s.io/kind@v0.33.0
+    local kind_version
+    kind_version=$(e2e-kind-version) || exit 1
+    echo "Installing kind ${kind_version} ..."
+    GOOS=${OS} go install "sigs.k8s.io/kind@${kind_version}"
     local bin_path
     bin_path=$(go env GOBIN)
     if [[ -z "${bin_path}" ]]; then

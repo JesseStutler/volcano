@@ -118,6 +118,25 @@ make images
 make e2e
 ```
 
+The e2e tests run on the latest Kubernetes version pinned in `hack/e2e-k8s-versions.json`.
+To run a suite on another pinned version, set `K8S_VERSION` to its minor version:
+
+```bash
+K8S_VERSION=v1.35 make e2e-test-schedulingbase
+```
+
+In CI, `.github/workflows/e2e.yaml` runs every suite on the latest Kubernetes version for each
+pull request. `.github/workflows/e2e_older_k8s.yaml` runs them on the three previous minor
+versions: on every push to `master`, every night, and on pull requests that change dependencies
+or the e2e cluster setup. Maintainers can add the `run-e2e-older-k8s` label to run it on any
+other pull request.
+
+A few suites only run on the latest version:
+
+- DRA and Admission Policy, because they depend on Kubernetes APIs that still change between
+  releases (`resource.k8s.io` and `MutatingAdmissionPolicy`).
+- Spark, because it runs on minikube.
+
 If you want to run e2e tests in an existing cluster with Volcano deployed, run the following:
 
 ```bash

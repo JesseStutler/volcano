@@ -76,8 +76,9 @@ The main things that need to be done are as follows:
    # Verify code generation
    make verify
    
-   # E2E tests on specified k8s versions
-   # Test on both latest k8s version and historical versions
+   # E2E tests on the new k8s version and on an older one pinned in hack/e2e-k8s-versions.json
+   make e2e-test-schedulingbase
+   K8S_VERSION=v1.36 make e2e-test-schedulingbase
    ```
 
 7. **Update documentation**:
@@ -104,7 +105,12 @@ After merging the upgrade PR to master, the `sync-apis` workflow will automatica
 
 2. **Update build tools**: Try to update the versions of related tools such as kind and controller-gen to adapt to the new version of k8s to ensure that the generation of CRD and the verification cluster of CI runtime are correct: https://github.com/volcano-sh/volcano/pull/3404
     - Update `controller-gen` version if needed
-    - Update `kind` version in CI workflows
+    - Update the versions used by the e2e tests, which are all pinned in `hack/e2e-k8s-versions.json`:
+      bump `kind_version`, add the new Kubernetes minor version (its `kubectl` version and the
+      node image digest from the kind release notes) and point `latest` to it
+    - Move the `Kubernetes vX.Y` jobs in `.github/workflows/e2e_older_k8s.yaml` to the three minor
+      versions before the new one, and remove the version that is no longer tested from
+      `hack/e2e-k8s-versions.json`
     - Update other code generation tools
 
 

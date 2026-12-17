@@ -50,8 +50,6 @@ CLUSTER_NAME=${CLUSTER_NAME:-integration}
 
 export CLUSTER_CONTEXT=("--name" "${CLUSTER_NAME}")
 
-export KIND_OPT=${KIND_OPT:="--config ${VK_ROOT}/hack/e2e-kind-config.yaml"}
-
 # kwok node config
 export KWOK_NODE_CPU=${KWOK_NODE_CPU:-8}      # 8 cores
 export KWOK_NODE_MEMORY=${KWOK_NODE_MEMORY:-8Gi}  # 8GB
@@ -447,7 +445,11 @@ if [[ $? -eq 0 ]]; then
 
     export CLUSTER_NAME=<custom cluster name>  # default: integration
 
-Customize kind options other than --name:
+Select the Kubernetes minor version, one of those pinned in hack/e2e-k8s-versions.json:
+
+    export K8S_VERSION=<minor version>  # e.g. v1.35, default: the latest version
+
+Customize kind options other than --name (K8S_VERSION is then ignored):
 
     export KIND_OPT=<kind options>
 
@@ -472,12 +474,18 @@ if [[ "${SKIP_CLUSTER_SETUP:-0}" -eq 1 ]]; then
     echo "Skipping cluster setup (SKIP_CLUSTER_SETUP=1), using existing cluster"
     check-prerequisites
 else
+    if [[ -z "${KIND_OPT:-}" ]]; then
+        NODE_IMAGE=$(e2e-node-image "${K8S_VERSION:-}") || exit 1
+        export KIND_OPT="--image ${NODE_IMAGE} --config ${VK_ROOT}/hack/e2e-kind-config.yaml"
+    fi
+
     if [[ $CLEANUP_CLUSTER -eq 1 ]]; then
         trap cleanup EXIT
     fi
 
     check-prerequisites
     kind-up-cluster
+    kubectl version
     install-kwok-with-helm
     install-volcano
 fi
