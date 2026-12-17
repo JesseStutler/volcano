@@ -17,6 +17,6 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          suites: e2e-test-dra
+          make_target: e2e-test-dra
           log_directory: e2e-dra-logs
           artifact_name: volcano_e2e_dra_logs

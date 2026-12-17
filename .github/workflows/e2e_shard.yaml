@@ -56,6 +56,7 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          suites: ${{ matrix.target }} SHARDING_MODE=${{ matrix.mode }}
+          make_target: ${{ matrix.target }}
+          make_args: SHARDING_MODE=${{ matrix.mode }}
           log_directory: ${{ matrix.logs_dir }}
           artifact_name: ${{ matrix.artifact }}

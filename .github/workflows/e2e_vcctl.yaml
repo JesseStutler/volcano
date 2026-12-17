@@ -17,6 +17,6 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          suites: e2e-test-vcctl
+          make_target: e2e-test-vcctl
           log_directory: e2e-vcctl-logs
           artifact_name: volcano_e2e_vcctl_logs

@@ -1,14 +1,16 @@
-name: Run Volcano E2E suites
+name: Run a Volcano E2E suite
 description: >-
-  Installs kind and kubectl for the given Kubernetes version, loads the Volcano images built by
-  docker_images.yaml and runs one or more E2E suites. The repository must be checked out first.
+  Creates a kind cluster with the given Kubernetes version, loads the Volcano images built by
+  docker_images.yaml and runs one E2E make target. The repository must be checked out first.
 
 inputs:
-  suites:
-    description: >-
-      The suites to run, one per line. A line holds the arguments passed to make,
-      e.g. "e2e-test-agentscheduler SHARDING_MODE=soft". Several suites run one after another.
+  make_target:
+    description: Makefile target to run, e.g. e2e-test-schedulingbase.
     required: true
+  make_args:
+    description: Extra arguments for make, e.g. SHARDING_MODE=soft.
+    required: false
+    default: ""
   k8s_version:
     description: >-
       Kubernetes minor version pinned in hack/e2e-k8s-versions.json, e.g. v1.35.
@@ -73,42 +75,10 @@ runs:
       shell: bash
       env:
         K8S_VERSION: ${{ inputs.k8s_version }}
-        LOG_DIRECTORY: ${{ github.workspace }}/${{ inputs.log_directory }}
-        SUITES: ${{ inputs.suites }}
-      run: |
-        mapfile -t suites < <(grep -v '^[[:space:]]*$' <<< "${SUITES}")
-        if (( ${#suites[@]} == 0 )); then
-          echo "::error::No E2E suite was given"
-          exit 1
-        fi
-        if (( ${#suites[@]} == 1 )); then
-          ARTIFACTS_PATH="${LOG_DIRECTORY}" make ${suites[0]} FORCE_REBUILD=false
-          exit 0
-        fi
-
-        # Several suites: keep going after a failure, so that one run reports every failing suite.
-        # Each suite gets its own log directory and its own group in the job log.
-        {
-          echo "| Suite | Result | Minutes |"
-          echo "| --- | --- | --- |"
-        } >> "${GITHUB_STEP_SUMMARY}"
-        failed=0
-        for suite in "${suites[@]}"; do
-          start=${SECONDS}
-          echo "::group::make ${suite}"
-          if ARTIFACTS_PATH="${LOG_DIRECTORY}/${suite// /_}" make ${suite} FORCE_REBUILD=false; then
-            result="passed"
-          else
-            result="FAILED"
-            failed=1
-          fi
-          echo "::endgroup::"
-          if [[ "${result}" == "FAILED" ]]; then
-            echo "::error::make ${suite} failed"
-          fi
-          echo "| \`make ${suite}\` | ${result} | $(( (SECONDS - start) / 60 )) |" >> "${GITHUB_STEP_SUMMARY}"
-        done
-        exit "${failed}"
+        ARTIFACTS_PATH: ${{ github.workspace }}/${{ inputs.log_directory }}
+        MAKE_TARGET: ${{ inputs.make_target }}
+        MAKE_ARGS: ${{ inputs.make_args }}
+      run: make "${MAKE_TARGET}" ${MAKE_ARGS} FORCE_REBUILD=false
 
     - name: Upload E2E logs
       if: ${{ !success() }}

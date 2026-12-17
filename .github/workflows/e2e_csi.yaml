@@ -17,6 +17,6 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          suites: e2e-test-csi
+          make_target: e2e-test-csi
           log_directory: e2e-csi-logs
           artifact_name: volcano_e2e_csi_logs

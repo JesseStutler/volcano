@@ -17,6 +17,6 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          suites: e2e-test-schedulingaction
+          make_target: e2e-test-schedulingaction
           log_directory: e2e-scheduling-actions-logs
           artifact_name: volcano_e2e_scheduling_actions_logs
