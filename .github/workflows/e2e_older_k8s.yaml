@@ -74,8 +74,9 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     uses: ./.github/workflows/docker_images.yaml
 
-  # One job per older Kubernetes version. Each one shows up as a collapsible group of suites,
-  # and every suite inside it can be re-run on its own.
+  # One job per older Kubernetes version. The Actions run page shows each version as one
+  # collapsible group. A pull request shows one check per job of e2e_older_k8s_suites.yaml,
+  # named like "Kubernetes v1.35 / Scheduling", and each of them can be re-run on its own.
   # The exact patch version and node image of each minor version come from hack/e2e-k8s-versions.json.
   k8s-v1-36:
     name: Kubernetes v1.36

@@ -30,8 +30,7 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          make_target: e2e-test-hypernode
-          make_args: HYPERNODE_CONTROLLER_MODE=${{ matrix.mode }} HYPERNODE_E2E_PROFILE=${{ matrix.profile }}
+          suites: e2e-test-hypernode HYPERNODE_CONTROLLER_MODE=${{ matrix.mode }} HYPERNODE_E2E_PROFILE=${{ matrix.profile }}
           log_directory: e2e-hypernode-logs
           artifact_name: volcano_e2e_hypernode_${{ matrix.name }}_logs
 

@@ -17,7 +17,7 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          make_target: e2e-test-admission-policy
+          suites: e2e-test-admission-policy
           log_directory: e2e-admission-logs
           artifact_name: volcano_e2e_admission_policy_logs
 
@@ -32,6 +32,6 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          make_target: e2e-test-admission-webhook
+          suites: e2e-test-admission-webhook
           log_directory: e2e-admission-logs
           artifact_name: volcano_e2e_admission_webhook_logs

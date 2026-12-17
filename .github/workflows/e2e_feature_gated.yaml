@@ -34,6 +34,6 @@ jobs:
       - name: Run E2E Suite
         uses: ./.github/actions/e2e-run
         with:
-          make_target: ${{ inputs.make_target }}
+          suites: ${{ inputs.make_target }}
           log_directory: ${{ inputs.log_directory }}
           artifact_name: ${{ inputs.artifact_name }}
